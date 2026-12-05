@@ -1,0 +1,109 @@
+name: Branded build
+
+# Builds upstream l0ng-ai/openidea `main` with this fork's app icon (branding/ and the icon
+# files listed below) and publishes the installers as a GitHub release of this fork.
+# Runs daily and only builds when upstream has new commits; run it by hand to force a build.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force: { description: "Build even if this upstream commit was built already", type: boolean, default: true }
+  push:
+    branches: [fork/brand]
+    paths: ["branding/**", "src-tauri/icons/**", "src/assets/openidea-logo.png", ".github/workflows/fork-brand-build.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: branded-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: l0ng-ai/openidea
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.up.outputs.sha }}
+      tag: ${{ steps.up.outputs.tag }}
+      build: ${{ steps.up.outputs.build }}
+    steps:
+      - id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ github.event_name == 'push' || inputs.force == true }}
+        run: |
+          sha="$(git ls-remote "https://github.com/$UPSTREAM" refs/heads/main | cut -f1)"
+          brand="$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/fork/brand | cut -f1)"
+          tag="brand-${sha:0:7}-${brand:0:7}"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "build=false" >> "$GITHUB_OUTPUT"; echo "$tag already built"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows x64, os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { name: macOS arm64, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: Linux x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+    runs-on: ${{ matrix.os }}
+    env:
+      OPENIDEA_BUILD: ${{ needs.check.outputs.sha }}
+    steps:
+      - name: Upstream source
+        uses: actions/checkout@v5
+        with: { repository: "${{ env.UPSTREAM }}", ref: "${{ needs.check.outputs.sha }}" }
+      - name: Fork branding
+        uses: actions/checkout@v5
+        with: { ref: fork/brand, path: .brand }
+      - name: Apply branding
+        shell: bash
+        run: |
+          cp -R .brand/branding .
+          cp -R .brand/src-tauri/icons/. src-tauri/icons/
+          cp .brand/src/assets/openidea-logo.png src/assets/openidea-logo.png
+          cp .brand/docs/favicon.svg docs/favicon.svg
+          cp .brand/docs/logo/*.svg docs/logo/
+          rm -rf .brand
+          git status --short
+      - uses: pnpm/action-setup@v5
+        with: { version: 11 }
+      - uses: actions/setup-node@v5
+        with: { node-version: 22, cache: pnpm }
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "${{ matrix.target }}" }
+      - uses: Swatinem/rust-cache@v2
+        with: { key: "${{ matrix.target }}", cache-on-failure: true }
+      - name: Linux deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf
+      - run: pnpm install --frozen-lockfile
+      # Unsigned; the updater is off so the app never "updates" back to the upstream icon.
+      - uses: tauri-apps/tauri-action@v0.6.2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ needs.check.outputs.tag }}
+          releaseName: "OpenIDEA (branded) ${{ needs.check.outputs.tag }}"
+          releaseBody: "Upstream ${{ env.UPSTREAM }}@${{ needs.check.outputs.sha }} built with this fork's app icon. Unsigned; auto-update is off."
+          releaseCommitish: fork/brand
+          releaseDraft: false
+          prerelease: false
+          args: --target ${{ matrix.target }} --config branding/fork-build.conf.json
+          uploadUpdaterJson: false
