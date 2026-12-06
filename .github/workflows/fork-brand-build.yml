@@ -1,0 +1,180 @@
+name: Branded build
+
+# Fork-only workflow (the one file this fork adds to `main`, so "Sync fork" never conflicts).
+#
+# Builds upstream l0ng-ai/openidea `main` with the app icon from this fork's `fork/brand` branch
+# and publishes the installers as a release of this fork:
+#   Windows: *_x64-setup.exe / *.msi   macOS: *.dmg   Linux: *.deb / *.rpm / *.AppImage
+# Runs daily and builds only when upstream `main` or `fork/brand` has changed; run it from the
+# Actions tab to build now. Builds are unsigned and auto-update is off, so the app never
+# replaces itself with an upstream build that has the old icon. The last 3 releases are kept.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: Platforms to build
+        type: choice
+        options: [all, windows, macos, linux]
+        default: all
+      force:
+        description: Build even if this upstream commit was built already
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: branded-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: l0ng-ai/openidea
+  BRAND_REF: fork/brand
+  KEEP_RELEASES: 3
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      sha: ${{ steps.plan.outputs.sha }}
+      tag: ${{ steps.plan.outputs.tag }}
+      release_id: ${{ steps.release.outputs.id }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force == true }}
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
+        run: |
+          sha="$(git ls-remote "https://github.com/$UPSTREAM" refs/heads/main | cut -f1)"
+          brand="$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" "refs/heads/$BRAND_REF" | cut -f1)"
+          version="$(curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM/$sha/src-tauri/tauri.conf.json" | jq -r .version)"
+          tag="v$version-brand.${sha:0:7}.${brand:0:7}"
+          all='[
+            {"name":"Windows x64","platform":"windows","os":"windows-latest","target":"x86_64-pc-windows-msvc"},
+            {"name":"macOS arm64","platform":"macos","os":"macos-latest","target":"aarch64-apple-darwin"},
+            {"name":"Linux x64","platform":"linux","os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"}]'
+          matrix="$(jq -c --arg p "$PLATFORMS" '{include: [.[] | select($p == "all" or .platform == $p)]}' <<<"$all")"
+          build=true
+          if [ "$FORCE" != "true" ] && gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            build=false
+            echo "::notice::$tag is already built; nothing to do."
+          fi
+          {
+            echo "sha=$sha"; echo "tag=$tag"; echo "version=$version"; echo "build=$build"; echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
+      # One draft release up front, so the parallel builds upload into the same release.
+      - id: release
+        if: steps.plan.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          SHA: ${{ steps.plan.outputs.sha }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          {
+            echo "OpenIDEA $VERSION built from upstream [\`${SHA:0:7}\`](https://github.com/$UPSTREAM/commit/$SHA) with this fork's app icon."
+            echo
+            echo "| Platform | Download |"
+            echo "| --- | --- |"
+            echo "| Windows x64 | \`OpenIDEA_${VERSION}_x64-setup.exe\` (installer) or \`.msi\` |"
+            echo "| macOS (Apple silicon) | \`OpenIDEA_${VERSION}_aarch64.dmg\` |"
+            echo "| Linux x64 | \`.deb\`, \`.rpm\` or \`.AppImage\` |"
+            echo
+            echo "Unsigned build: Windows SmartScreen may ask to confirm (More info → Run anyway); on macOS right-click the app → Open the first time. Auto-update is off; new builds appear here."
+          } > notes.md
+          url="$(gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --target "$BRAND_REF" \
+            --title "OpenIDEA $VERSION (branded · upstream ${SHA:0:7})" --notes-file notes.md)"
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -1)"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "Draft release: $url (id $id)"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    env:
+      OPENIDEA_BUILD: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - name: Upstream source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { repository: "${{ env.UPSTREAM }}", ref: "${{ needs.prepare.outputs.sha }}" }
+      - name: Fork branding
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { ref: "${{ env.BRAND_REF }}", path: .brand }
+      - name: Apply branding
+        shell: bash
+        run: |
+          cp -R .brand/branding .
+          cp -R .brand/src-tauri/icons/. src-tauri/icons/
+          cp .brand/src/assets/openidea-logo.png src/assets/openidea-logo.png
+          cp .brand/docs/favicon.svg docs/favicon.svg
+          cp .brand/docs/logo/*.svg docs/logo/
+          rm -rf .brand
+          git status --short
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+        with: { version: 11 }
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with: { node-version: 22, cache: pnpm }
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with: { targets: "${{ matrix.target }}" }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { key: "${{ matrix.target }}", cache-on-failure: true }
+      - name: Linux deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf
+      - run: pnpm install --frozen-lockfile
+      - name: Build and upload
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          tagName: ${{ needs.prepare.outputs.tag }}
+          args: --target ${{ matrix.target }} --config branding/fork-build.conf.json
+          includeUpdaterJson: false
+
+  publish:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.build == 'true' && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish, or drop the draft when every build failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          RESULT: ${{ needs.build.result }}
+        run: |
+          assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')"
+          if [ "$assets" = "0" ]; then
+            gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            echo "::error::No build succeeded; draft release removed."
+            exit 1
+          fi
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest
+          [ "$RESULT" = "success" ] || echo "::warning::Some platforms failed; published what built."
+          echo "### Download: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the last ${{ env.KEEP_RELEASES }} branded releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list -R "$GITHUB_REPOSITORY" --limit 100 --exclude-drafts --json tagName,createdAt \
+            --jq "[.[] | select(.tagName | test(\"brand\"))] | sort_by(.createdAt) | reverse | .[$KEEP_RELEASES:] | .[].tagName" |
+            while read -r tag; do
+              echo "Removing old release $tag"
+              gh release delete "$tag" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            done
