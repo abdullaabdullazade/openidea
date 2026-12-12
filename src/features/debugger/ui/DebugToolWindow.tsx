@@ -70,8 +70,8 @@ import { useExpressionCompletion } from "./ExpressionCompletion";
 import { pushHistory, readHistory } from "./expressionHistory";
 import { sortVariables } from "../values";
 import { workflowSettings } from "@/platform/workflowSettings";
-import { useDebugSessionExtensions, useToolWindowShown } from "@/workbench/contributions";
-import { useToolWindowLayout } from "@/workbench/toolwindows/store";
+import { useDebugSessionExtensions, usePaneShown } from "@/workbench/contributions";
+import { useToolWindowPanelAnchor } from "@/workbench/toolwindows/store";
 import styles from "./DebugToolWindow.module.css";
 import { tx, useTx } from "@/platform/i18n";
 
@@ -218,7 +218,7 @@ export function DebugServiceView({ sessionId, console: consolePane }: { sessionI
 }
 
 export function DebugToolWindow() {
-  const sideDocked = useToolWindowLayout((s) => (s.placements.debug?.anchor ?? "bottom") !== "bottom");
+  const sideDocked = useToolWindowPanelAnchor("debug", "bottom") !== "bottom";
   return <DebugView sideDocked={sideDocked} />;
 }
 
@@ -727,7 +727,7 @@ function VariablesPane({ session }: { session: DebugSession }) {
   const editor = settings?.editor;
   const live = liveWatchesApply(session);
   // A hidden tool window stays mounted: its watches must not go on running in the page.
-  const liveWatches = useLiveWatches(session, watches, useToolWindowShown());
+  const liveWatches = useLiveWatches(session, watches, usePaneShown());
   // Same thread and stack depth across stops: compare like with like.
   const changeScope = `${session.id}:${session.selectedThread}:${session.frames.findIndex((f) => f.id === frame)}`;
 
