@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 512 512" role="img" aria-label="OpenIDEA">
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="OpenIDEA">
   <defs>
     <linearGradient id="oi-a" gradientUnits="userSpaceOnUse" x1="256" y1="256" x2="256" y2="30">
       <stop offset="0" stop-color="#6B4DFF"/><stop offset="1" stop-color="#21D0FF"/>

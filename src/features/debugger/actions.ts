@@ -14,7 +14,7 @@ import {
   type RunId,
 } from "@/platform/ipc";
 import { downloadJdkActions } from "@/platform/jdk";
-import { followLaunchBuild } from "@/features/build/store";
+import { followLaunchBuild } from "@/workbench/contributions";
 import { useProject } from "@/platform/project";
 import { isRemoteWindow } from "@/platform/remote";
 import { openExternalUrl } from "@/platform/openUrl";
@@ -529,7 +529,10 @@ async function startConfig(arg: unknown) {
     ?.saveAll()
     .catch(() => undefined);
   await startSession(pluginConfig ? withPluginRun(launch, pluginConfig, config.command) : launch, {
-    runConfig: sessionOrigin,
+    // `aspireHost` comes from resolving the project: the session needs it to offer the dashboard.
+    runConfig: prepared.params?.aspireHost
+      ? { ...sessionOrigin, params: { ...sessionOrigin.params, aspireHost: "true" } }
+      : sessionOrigin,
     show,
   });
   await xdebugCheck;
@@ -847,6 +850,10 @@ export function registerDebugActions(): () => void {
             ? arg.configId
             : undefined,
           typeof arg === "object" && arg !== null && "allowBuildErrors" in arg && arg.allowBuildErrors === true,
+          typeof arg === "object" && arg !== null && "built" in arg && arg.built === true,
+          typeof arg === "object" && arg !== null && "classFiles" in arg && Array.isArray(arg.classFiles)
+            ? arg.classFiles.filter((file): file is string => typeof file === "string")
+            : undefined,
         ),
     },
     {

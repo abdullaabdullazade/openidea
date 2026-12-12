@@ -89,6 +89,11 @@ describe("TextField", () => {
     expect(onChange).toHaveBeenLastCalledWith("typed");
   });
 
+  it("paints its caret in the theme's caret colour, not CodeMirror's black (#7433)", () => {
+    renderControlled("Field", "");
+    expect(getComputedStyle(contentOf("Field")).caretColor).toBe("var(--caret, var(--fg-strong))");
+  });
+
   it("follows an external value change", () => {
     const { rerender } = renderStatic("Field", "first");
     const view = viewOf("Field");
@@ -157,5 +162,85 @@ describe("TextField", () => {
     } finally {
       disposeVim();
     }
+  });
+
+  it("takes no edits while read-only, and reports caret moves that don't change the text", () => {
+    const onSelectionChange = vi.fn();
+    function Holder({ readOnly }: { readOnly: boolean }) {
+      const [text, setText] = useState("hello");
+      return (
+        <TextField
+          path="test://field"
+          ariaLabel="Field"
+          value={text}
+          onChange={setText}
+          readOnly={readOnly}
+          onSelectionChange={onSelectionChange}
+        />
+      );
+    }
+    const { rerender } = render(<Holder readOnly={false} />);
+    const view = viewOf("Field");
+    act(() => view.dispatch({ selection: { anchor: 2 } }));
+    expect(onSelectionChange).toHaveBeenCalledWith(2, view);
+    rerender(<Holder readOnly />);
+    expect(view.state.readOnly).toBe(true);
+    expect(contentOf("Field").getAttribute("contenteditable")).toBe("false");
+    rerender(<Holder readOnly={false} />);
+    expect(view.state.readOnly).toBe(false);
+  });
+
+  it("with Vim mode on, gives a key to onKeyDownFirst before Vim and to onKeyDown after it", async () => {
+    useVimSettings.setState({ enabled: true, handlers: {} }, true);
+    const disposeVim = activateVim();
+    const first = vi.fn((e: KeyboardEvent) => e.key === "ArrowDown");
+    const after = vi.fn((_e: KeyboardEvent) => false);
+    try {
+      function Holder() {
+        const [text, setText] = useState("one\ntwo");
+        return (
+          <TextField
+            path="test://field"
+            ariaLabel="Field"
+            value={text}
+            onChange={setText}
+            onKeyDownFirst={first}
+            onKeyDown={after}
+          />
+        );
+      }
+      render(<Holder />);
+      const view = await untilVim("Field");
+      act(() => view.focus());
+      act(() => view.dispatch({ selection: { anchor: 0 } }));
+      fireEvent.keyDown(view.contentDOM, { key: "ArrowDown" });
+      expect(first).toHaveBeenCalledTimes(1);
+      expect(view.state.selection.main.head).toBe(0);
+      fireEvent.keyDown(view.contentDOM, { key: "i" });
+      expect(view.dom.getAttribute("data-vim-mode")).toBe("insert");
+      fireEvent.keyDown(view.contentDOM, { key: "Escape" });
+      expect(view.dom.getAttribute("data-vim-mode")).toBe("normal");
+      expect(after.mock.calls.some(([e]) => e.key === "Escape" && !e.defaultPrevented)).toBe(false);
+    } finally {
+      disposeVim();
+    }
+  });
+
+  it("handles undo and redo from historyBeforeInput events", () => {
+    renderControlled("Field", "start");
+    const view = viewOf("Field");
+    act(() => {
+      view.focus();
+      view.dispatch({ changes: { from: 5, insert: " edited" }, userEvent: "input.type" });
+    });
+    expect(view.state.doc.toString()).toBe("start edited");
+    act(() => {
+      view.contentDOM.dispatchEvent(new InputEvent("beforeinput", { inputType: "historyUndo", cancelable: true }));
+    });
+    expect(view.state.doc.toString()).toBe("start");
+    act(() => {
+      view.contentDOM.dispatchEvent(new InputEvent("beforeinput", { inputType: "historyRedo", cancelable: true }));
+    });
+    expect(view.state.doc.toString()).toBe("start edited");
   });
 });

@@ -1,4 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 512 512" role="img" aria-label="OpenIDEA Dogfood"><title>OpenIDEA Dogfood</title><defs>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 512 512" role="img" aria-label="OpenIDEA Dogfood">
+<defs><filter id="grey"><feColorMatrix type="saturate" values="0"/></filter></defs>
+<g filter="url(#grey)"><g transform="translate(-20 -20) scale(1.078125)"><svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="OpenIDEA">
+  <defs>
     <linearGradient id="oi-a" gradientUnits="userSpaceOnUse" x1="256" y1="256" x2="256" y2="30">
       <stop offset="0" stop-color="#6B4DFF"/><stop offset="1" stop-color="#21D0FF"/>
     </linearGradient>
@@ -15,7 +18,8 @@
       <feDropShadow dx="0" dy="4" stdDeviation="7" flood-color="#0B0A1A" flood-opacity="0.35"/>
     </filter>
     <path id="oi-blade" d="M256 256 L150 92 L372 30 L466 236 Z"/>
-  <filter id="oi-grey"><feColorMatrix type="saturate" values="0"/></filter></defs><g filter="url(#oi-grey)"><g transform="translate(256 256) scale(0.94) translate(-247 -265)">
+  </defs>
+  <g transform="translate(256 256) scale(0.94) translate(-247 -265)">
     <g filter="url(#oi-shadow)">
       <use href="#oi-blade" fill="url(#oi-a)" opacity="0.93"/>
       <use href="#oi-blade" fill="url(#oi-b)" opacity="0.93" transform="rotate(120 256 256)"/>
@@ -24,4 +28,6 @@
     <circle cx="256" cy="256" r="112" fill="url(#oi-core)" filter="url(#oi-shadow)"/>
     <circle cx="227" cy="256" r="45" fill="none" stroke="#FFFFFF" stroke-width="24"/>
     <rect x="297" y="200" width="24" height="112" rx="4" fill="#FFFFFF"/>
-  </g></g></svg>
+  </g>
+</svg></g></g>
+</svg>
