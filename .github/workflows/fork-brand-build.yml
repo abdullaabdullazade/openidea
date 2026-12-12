@@ -119,7 +119,7 @@ jobs:
         run: |
           cp -R .brand/branding .
           cp -R .brand/src-tauri/icons/. src-tauri/icons/
-          cp .brand/src/assets/openidea-logo.png src/assets/openidea-logo.png
+          cp .brand/src/assets/openidea-logo.svg src/assets/openidea-logo.svg
           cp .brand/docs/favicon.svg docs/favicon.svg
           cp .brand/docs/logo/*.svg docs/logo/
           rm -rf .brand
