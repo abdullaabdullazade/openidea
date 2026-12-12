@@ -1,11 +1,5 @@
 import { execFileSync } from "node:child_process";
-import {
-  copyFileSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,34 +13,20 @@ const cli = createRequire(import.meta.url).resolve("@tauri-apps/cli/tauri.js");
 function exportIcons(input: string, files: string[]) {
   const output = mkdtempSync(join(tmpdir(), "openidea-icons-"));
   try {
-    execFileSync(
-      process.execPath,
-      [cli, "icon", join(source, input), "--output", output],
-      { stdio: "inherit" },
-    );
-    for (const name of files)
-      copyFileSync(join(output, name), join(icons, name));
+    execFileSync(process.execPath, [cli, "icon", join(source, input), "--output", output], { stdio: "inherit" });
+    for (const name of files) copyFileSync(join(output, name), join(icons, name));
   } finally {
     rmSync(output, { recursive: true, force: true });
   }
 }
 
 function writeBrandAssets() {
-  const artwork = readFileSync(
-    join(root, "src/assets/openidea-logo.svg"),
-    "utf8",
-  ).trim();
+  const artwork = readFileSync(join(root, "src/assets/openidea-logo.svg"), "utf8").trim();
   // Place the same drawing in each self-contained SVG. README images also render on GitHub.
   function mark(x: number, size: number) {
     return `<g transform="translate(${x} ${x}) scale(${size / 512})">${artwork}</g>`;
   }
-  function svg(
-    width: number,
-    height: number,
-    viewBox: string,
-    body: string,
-    label = "OpenIDEA",
-  ) {
+  function svg(width: number, height: number, viewBox: string, body: string, label = "OpenIDEA") {
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${viewBox}" role="img" aria-label="${label}">\n${body}\n</svg>\n`;
   }
   // macOS Dock icons share one rounded-square shape, so draw the mark on a dark continuous-corner
@@ -64,20 +44,14 @@ function writeBrandAssets() {
     ["-linux", mark(-10, 532)],
     ["-macos", macIcon],
   ] as const) {
-    writeFileSync(
-      join(source, `openidea${suffix}.svg`),
-      svg(1024, 1024, "0 0 512 512", icon),
-    );
+    writeFileSync(join(source, `openidea${suffix}.svg`), svg(1024, 1024, "0 0 512 512", icon));
     const grey = `<defs><filter id="grey"><feColorMatrix type="saturate" values="0"/></filter></defs>\n<g filter="url(#grey)">${icon}</g>`;
     writeFileSync(
       join(source, `openidea-dogfood${suffix}.svg`),
       svg(1024, 1024, "0 0 512 512", grey, "OpenIDEA Dogfood"),
     );
   }
-  copyFileSync(
-    join(source, "openidea.svg"),
-    join(source, "openidea-small.svg"),
-  );
+  copyFileSync(join(source, "openidea.svg"), join(source, "openidea-small.svg"));
   const favicon = svg(64, 64, "0 0 128 128", mark(-3, 134));
   writeFileSync(join(source, "openidea-mark.svg"), favicon);
   writeFileSync(join(root, "docs/favicon.svg"), favicon);
@@ -100,18 +74,11 @@ function writeBrandAssets() {
 
 if (!process.argv.includes("--windows")) {
   writeBrandAssets();
-  exportIcons("openidea-linux.svg", [
-    "icon.png",
-    "32x32.png",
-    "128x128.png",
-    "128x128@2x.png",
-  ]);
+  exportIcons("openidea-linux.svg", ["icon.png", "32x32.png", "128x128.png", "128x128@2x.png"]);
   exportIcons("openidea-macos.svg", ["icon.icns"]);
 }
 exportIcons("openidea-windows.svg", [
   "icon.ico",
   "StoreLogo.png",
-  ...[30, 44, 71, 89, 107, 142, 150, 284, 310].map(
-    (size) => `Square${size}x${size}Logo.png`,
-  ),
+  ...[30, 44, 71, 89, 107, 142, 150, 284, 310].map((size) => `Square${size}x${size}Logo.png`),
 ]);
