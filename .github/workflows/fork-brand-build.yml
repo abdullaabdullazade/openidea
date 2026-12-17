@@ -16,12 +16,16 @@ on:
       platforms:
         description: Platforms to build
         type: choice
-        options: [all, windows, macos, linux]
+        options: [all, windows, macos, linux, "windows,macos"]
         default: all
       force:
         description: Build even if this upstream commit was built already
         type: boolean
         default: true
+      upstream_sha:
+        description: Upstream commit to build (empty = latest main). Builds of an already published commit are added to its release.
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -52,8 +56,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           FORCE: ${{ inputs.force == true }}
           PLATFORMS: ${{ inputs.platforms || 'all' }}
+          UPSTREAM_SHA: ${{ inputs.upstream_sha }}
         run: |
-          sha="$(git ls-remote "https://github.com/$UPSTREAM" refs/heads/main | cut -f1)"
+          if [ -n "$UPSTREAM_SHA" ]; then
+            sha="$(gh api "repos/$UPSTREAM/commits/$UPSTREAM_SHA" --jq .sha)"
+          else
+            sha="$(git ls-remote "https://github.com/$UPSTREAM" refs/heads/main | cut -f1)"
+          fi
           brand="$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" "refs/heads/$BRAND_REF" | cut -f1)"
           version="$(curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM/$sha/src-tauri/tauri.conf.json" | jq -r .version)"
           tag="v$version-brand.${sha:0:7}.${brand:0:7}"
@@ -61,7 +70,7 @@ jobs:
             {"name":"Windows x64","platform":"windows","os":"windows-latest","target":"x86_64-pc-windows-msvc"},
             {"name":"macOS arm64","platform":"macos","os":"macos-latest","target":"aarch64-apple-darwin"},
             {"name":"Linux x64","platform":"linux","os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"}]'
-          matrix="$(jq -c --arg p "$PLATFORMS" '{include: [.[] | select($p == "all" or .platform == $p)]}' <<<"$all")"
+          matrix="$(jq -c --arg p "$PLATFORMS" '{include: [.[] | select($p == "all" or (.platform as $x | $p | split(",") | index($x)))]}' <<<"$all")"
           build=true
           if [ "$FORCE" != "true" ] && gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             build=false
@@ -79,6 +88,13 @@ jobs:
           SHA: ${{ steps.plan.outputs.sha }}
           VERSION: ${{ steps.plan.outputs.version }}
         run: |
+          # A published release of this commit gets the new platforms added; a leftover draft is redone.
+          existing="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .id 2>/dev/null || true)"
+          if [ -n "$existing" ]; then
+            echo "id=$existing" >> "$GITHUB_OUTPUT"
+            echo "Adding to the published release $TAG (id $existing)"
+            exit 0
+          fi
           gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
           {
             echo "OpenIDEA $VERSION built from upstream [\`${SHA:0:7}\`](https://github.com/$UPSTREAM/commit/$SHA) with this fork's app icon."
