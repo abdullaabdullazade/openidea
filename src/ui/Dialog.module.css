@@ -9,6 +9,12 @@
   padding: 24px;
   background: transparent;
 }
+.modeless {
+  pointer-events: none;
+}
+.modeless > .dialog {
+  pointer-events: auto;
+}
 .top {
   align-items: flex-start;
   padding-top: 10vh;
@@ -31,6 +37,11 @@
   outline: none;
   overflow: hidden;
   animation: rise var(--dur) var(--ease);
+}
+:global(:root[data-glass]) .dialog {
+  background: var(--glass-popup-tint);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
 }
 /* macOS / Windows window: 10px corners, hairline frame, large soft window shadow. */
 .window {
@@ -389,8 +400,13 @@
   align-items: stretch;
   background: var(--bg-app);
 }
+.sheetBackdrop:not(.bottomBackdrop),
+.bottomBackdrop .dialog.sheet {
+  animation: presentSheet var(--dur-slow) var(--ease);
+}
 /* Over the dialog's own size (a search popup's fixed height). */
 .dialog.sheet {
+  animation: none;
   width: 100% !important;
   height: 100% !important;
   max-width: none !important;
@@ -399,7 +415,7 @@
   border: 0;
   border-radius: 0;
   box-shadow: none;
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  padding: env(safe-area-inset-top) var(--safe-area-right) env(safe-area-inset-bottom) var(--safe-area-left);
 }
 .sheetHeader {
   flex: none;
@@ -444,8 +460,15 @@
 }
 
 .sheetBackdrop.bottomBackdrop {
+  /* A submenu sheet can sit over an anchored popup. */
+  z-index: var(--z-popup);
   align-items: flex-end;
   background: var(--bg-scrim);
+}
+@keyframes presentSheet {
+  from {
+    transform: translateY(100%);
+  }
 }
 .bottomBackdrop .dialog.sheet {
   height: auto !important;

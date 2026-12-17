@@ -111,19 +111,36 @@ struct Phone {
     legacy_desktop_file: PathBuf,
     desktops_file: PathBuf,
     hosts_file: PathBuf,
+    /// Relay URLs pairing tries, as a JSON array of strings (`relays.json`); for a
+    /// self-hosted relay, to cut latency or when the built-in one is unreachable.
+    relays_file: PathBuf,
     endpoint: tokio::sync::OnceCell<iroh::Endpoint>,
     connection: Mutex<Option<Arc<Connection>>>,
     /// One connection attempt at a time.
     connecting: tokio::sync::Mutex<()>,
+    cancel_connect: tokio::sync::watch::Sender<()>,
 }
 
 impl Phone {
+    /// The relay URLs the user configured, parsed; invalid ones are skipped. With no
+    /// `relays.json` (or nothing usable in it), pairs through the built-in relay.
+    fn relays(&self) -> Vec<iroh::RelayUrl> {
+        let urls: Vec<String> =
+            std::fs::read(&self.relays_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        ide_pair::configured_relays(&urls.join(","))
+    }
+
     async fn endpoint(&self) -> Reply<&iroh::Endpoint> {
         self.endpoint
             .get_or_try_init(|| async {
                 let key = ide_pair::load_or_create_key(&self.key_file).map_err(|e| failure("io", e))?;
-                iroh::Endpoint::builder(iroh::endpoint::presets::N0)
-                    .secret_key(key)
+                // Some webviews never report going offline. Bound a silent link without
+                // imposing a deadline on long-running commands over a healthy connection.
+                let transport = iroh::endpoint::QuicTransportConfig::builder()
+                    .max_idle_timeout(Some(iroh::endpoint::VarInt::from_u32(10_000).into()))
+                    .build();
+                ide_pair::endpoint_builder(key, &self.relays())
+                    .transport_config(transport)
                     .bind()
                     .await
                     .map_err(|e| failure("unavailable", e))
@@ -176,8 +193,44 @@ impl Phone {
         write_json(&self.hosts_file, hosts)
     }
 
+    fn remember_allowed_host(&self, name: String, addr: iroh::EndpointAddr) -> Reply<()> {
+        let mut hosts = self.hosts();
+        hosts.retain(|h| h.name != name && h.addr.id != addr.id);
+        hosts.push(PairedDesktop { name, addr });
+        self.save_hosts(&hosts)
+    }
+
+    /// Keep an existing SSH alias, and never replace a different host with the same name.
+    fn remember_paired_host(&self, mut paired: PairedDesktop) -> Reply<String> {
+        let mut hosts = self.hosts();
+        if let Some(saved) = hosts.iter_mut().find(|h| h.addr.id == paired.addr.id) {
+            saved.addr = paired.addr;
+            let name = saved.name.clone();
+            self.save_hosts(&hosts)?;
+            return Ok(name);
+        }
+        let base = paired.name.clone();
+        let mut suffix = 2;
+        while hosts.iter().any(|h| h.name == paired.name) {
+            paired.name = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        let name = paired.name.clone();
+        hosts.push(paired);
+        self.save_hosts(&hosts)?;
+        Ok(name)
+    }
+
     fn current(&self) -> Option<Arc<Connection>> {
         self.connection.lock().clone()
+    }
+
+    fn disconnect(&self) {
+        let mut slot = self.connection.lock();
+        self.cancel_connect.send_replace(());
+        if let Some(c) = slot.take() {
+            c.link.close(0u32.into(), b"disconnected");
+        }
     }
 }
 
@@ -315,6 +368,23 @@ async fn connect(
     code: Option<&str>,
     host: bool,
 ) -> Reply<PhoneSession> {
+    let attempt = phone.cancel_connect.subscribe();
+    let mut cancelled = attempt.clone();
+    tokio::select! {
+        biased;
+        _ = cancelled.changed() => Err(failure("cancelled", "connection cancelled")),
+        result = establish(app, phone, desktop, code, host, attempt) => result,
+    }
+}
+
+async fn establish(
+    app: &AppHandle,
+    phone: &Phone,
+    desktop: &PairedDesktop,
+    code: Option<&str>,
+    host: bool,
+    attempt: tokio::sync::watch::Receiver<()>,
+) -> Reply<PhoneSession> {
     let _one = phone.connecting.lock().await;
     let endpoint = phone.endpoint().await?;
     let (link, addr) = dial(endpoint, &desktop.addr, code.is_none()).await?;
@@ -335,20 +405,38 @@ async fn connect(
     let (info, commands): (ServerInfo, Vec<String>) =
         tokio::try_join!(peer.request("initialize", json!({}), None), peer.request("commands", json!({}), None),)
             .map_err(|e| failure("unavailable", e))?;
-    // A host goes by the name the desktop gave it; a desktop by its own.
-    let name = if host { desktop.name.clone() } else { welcome.desktop.clone() };
-    let session = PhoneSession { id: desktop.id(), desktop: name, host, commands, os: info.os, home: info.home };
-    let current = Arc::new(Connection {
-        link: connection,
-        peer: peer.clone(),
-        scope,
-        session: session.clone(),
-        channels,
-        next_channel: AtomicU64::new(1),
-    });
-    if let Some(old) = phone.connection.lock().replace(current.clone()) {
-        old.link.close(0u32.into(), b"replaced");
-    }
+    // A scanned code can come from openidea-server itself, without a paired desktop.
+    let name = if host { desktop.name.clone() } else { welcome.desktop };
+    let host = host || (code.is_some() && commands.iter().any(|cmd| cmd == "host_instance"));
+    let mut session = PhoneSession { id: desktop.id(), desktop: name, host, commands, os: info.os, home: info.home };
+    let current = {
+        let mut slot = phone.connection.lock();
+        // A cancellation can race the last poll of the handshake.
+        if attempt.has_changed().unwrap_or(true) {
+            connection.close(0u32.into(), b"cancelled");
+            return Err(failure("cancelled", "connection cancelled"));
+        }
+        if code.is_some() {
+            let paired = PairedDesktop { name: session.desktop.clone(), addr: addr.clone() };
+            if host {
+                session.desktop = phone.remember_paired_host(paired)?;
+            } else {
+                phone.remember_desktop(paired)?;
+            }
+        }
+        let current = Arc::new(Connection {
+            link: connection,
+            peer: peer.clone(),
+            scope,
+            session: session.clone(),
+            channels,
+            next_channel: AtomicU64::new(1),
+        });
+        if let Some(old) = slot.replace(current.clone()) {
+            old.link.close(0u32.into(), b"replaced");
+        }
+        current
+    };
     let watching = app.clone();
     tauri::async_runtime::spawn(async move {
         peer.closed().await;
@@ -420,15 +508,13 @@ fn phone_link(phone: State<'_, Phone>) -> Option<PhoneLink> {
     })
 }
 
-/// Pairs with the desktop whose pairing code (`openidea-pair:…`) the user scanned or pasted.
+/// Pairs with the desktop or remote host whose code the user scanned or pasted.
 #[tauri::command]
 async fn phone_pair(app: AppHandle, phone: State<'_, Phone>, code: String) -> Reply<PhoneSession> {
     let ticket = ide_pair::Ticket::decode(code.trim())
         .map_err(|_| failure("invalidInput", "this is not an OpenIDEA pairing code"))?;
     let desktop = PairedDesktop { name: ticket.desktop.clone(), addr: ticket.addr.clone() };
-    let session = connect(&app, &phone, &desktop, Some(&ticket.code), false).await?;
-    phone.remember_desktop(PairedDesktop { name: session.desktop.clone(), addr: desktop.addr })?;
-    Ok(session)
+    connect(&app, &phone, &desktop, Some(&ticket.code), false).await
 }
 
 /// Connects to the paired desktop `desktop` (an id of `phone_status`) again.
@@ -446,10 +532,7 @@ async fn phone_connect(app: AppHandle, phone: State<'_, Phone>, desktop: String)
 #[tauri::command]
 fn phone_host_save(phone: State<'_, Phone>, name: String, addr: Value) -> Reply<()> {
     let addr: iroh::EndpointAddr = serde_json::from_value(addr).map_err(|e| failure("invalidInput", e))?;
-    let mut hosts = phone.hosts();
-    hosts.retain(|h| h.name != name);
-    hosts.push(PairedDesktop { name, addr });
-    phone.save_hosts(&hosts)
+    phone.remember_allowed_host(name, addr)
 }
 
 /// Connects to a saved host directly (again).
@@ -484,6 +567,12 @@ async fn phone_host_forget(app: AppHandle, phone: State<'_, Phone>, name: String
     let mut hosts = phone.hosts();
     hosts.retain(|h| h.name != name);
     phone.save_hosts(&hosts)
+}
+
+/// Leave the transport immediately, even when the peer cannot acknowledge a close.
+#[tauri::command]
+fn phone_disconnect(phone: State<'_, Phone>) {
+    phone.disconnect();
 }
 
 /// Forgets the paired desktop `desktop`, disconnecting from it when it is the current connection.
@@ -592,9 +681,11 @@ pub fn run() {
                 legacy_desktop_file: data.join("desktop.json"),
                 desktops_file: data.join("desktops.json"),
                 hosts_file: data.join("hosts.json"),
+                relays_file: data.join("relays.json"),
                 endpoint: tokio::sync::OnceCell::new(),
                 connection: Mutex::default(),
                 connecting: tokio::sync::Mutex::new(()),
+                cancel_connect: tokio::sync::watch::Sender::new(()),
             });
             Ok(())
         })
@@ -603,6 +694,7 @@ pub fn run() {
             phone_link,
             phone_pair,
             phone_connect,
+            phone_disconnect,
             phone_forget,
             phone_host_save,
             phone_host_connect,
@@ -625,14 +717,58 @@ mod tests {
             legacy_desktop_file: dir.join("desktop.json"),
             desktops_file: dir.join("desktops.json"),
             hosts_file: dir.join("hosts.json"),
+            relays_file: dir.join("relays.json"),
             endpoint: tokio::sync::OnceCell::new(),
             connection: Mutex::default(),
             connecting: tokio::sync::Mutex::new(()),
+            cancel_connect: tokio::sync::watch::Sender::new(()),
         }
     }
 
     fn desktop(name: &str) -> PairedDesktop {
         PairedDesktop { name: name.into(), addr: iroh::EndpointAddr::new(iroh::SecretKey::generate().public()) }
+    }
+
+    #[test]
+    fn allowing_a_scanned_host_keeps_one_entry_under_its_ssh_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = phone(dir.path());
+        let host = desktop("box");
+        phone.remember_paired_host(host.clone()).unwrap();
+        phone.remember_allowed_host("ssh-123".into(), host.addr.clone()).unwrap();
+        assert_eq!(phone.hosts().len(), 1);
+        assert_eq!(phone.host("ssh-123").unwrap().id(), host.id());
+    }
+
+    #[test]
+    fn scanned_hosts_keep_ssh_aliases_and_do_not_replace_namesakes() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = phone(dir.path());
+        let original = desktop("box");
+        phone.save_hosts(std::slice::from_ref(&original)).unwrap();
+        let other = desktop("box");
+        let name = phone.remember_paired_host(other.clone()).unwrap();
+        assert_ne!(name, "box");
+        assert_eq!(phone.host(&name).unwrap().id(), other.id());
+        assert_eq!(
+            phone.remember_paired_host(PairedDesktop { name: "new".into(), ..original.clone() }).unwrap(),
+            "box"
+        );
+        assert_eq!(phone.host("box").unwrap().id(), original.id());
+        assert_eq!(phone.hosts().len(), 2);
+        assert!(phone.desktops().is_empty());
+    }
+
+    #[test]
+    fn the_configured_relays_are_parsed_and_invalid_ones_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = phone(dir.path());
+        // Without relays.json, pairing falls back to the built-in relay.
+        assert_eq!(phone.relays(), vec![ide_pair::OPENIDEA_RELAY.parse().unwrap()]);
+        std::fs::write(&phone.relays_file, r#"["https://relay.example.net", "not-a-url"]"#).unwrap();
+        let relays = phone.relays();
+        assert_eq!(relays.len(), 1);
+        assert_eq!(relays[0].to_string(), "https://relay.example.net/");
     }
 
     #[test]
@@ -658,6 +794,49 @@ mod tests {
         phone.remember_desktop(PairedDesktop { name: "Work Laptop".into(), ..laptop.clone() }).unwrap();
         assert_eq!(phone.desktops().iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Work Laptop", "Mac mini"]);
         assert_eq!(phone.desktop(&laptop.id()).unwrap().name, "Work Laptop");
+    }
+
+    #[tokio::test]
+    async fn disconnect_releases_pending_commands_without_forgetting_the_desktop() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = phone(dir.path());
+        let server = ide_pair::bind_local(true).await;
+        let client = ide_pair::bind_local(false).await;
+        let saved = PairedDesktop { name: "Laptop".into(), addr: server.addr() };
+        phone.remember_desktop(saved.clone()).unwrap();
+        let (link, server_link) = tokio::join!(client.connect(saved.addr.clone(), ide_pair::ALPN), async {
+            server.accept().await.unwrap().await.unwrap()
+        });
+        let link = link.unwrap();
+        let (send, recv) = link.open_bi().await.unwrap();
+        let peer = Peer::connect(recv, send, Arc::new(ide_jsonrpc::NoopHandler));
+        *phone.connection.lock() = Some(Arc::new(Connection {
+            link,
+            peer: peer.clone(),
+            scope: String::new(),
+            session: PhoneSession {
+                id: saved.id(),
+                desktop: saved.name.clone(),
+                host: false,
+                commands: vec![],
+                os: String::new(),
+                home: String::new(),
+            },
+            channels: Channels::default(),
+            next_channel: AtomicU64::new(1),
+        }));
+        let request = peer.request::<_, Value>("invoke", json!({}), None);
+        tokio::pin!(request);
+        tokio::select! {
+            _ = &mut request => panic!("server hasn't replied"),
+            streams = server_link.accept_bi() => {
+                let _streams = streams.unwrap();
+                phone.disconnect();
+                assert!(phone.current().is_none());
+                assert!(phone.desktop(&saved.id()).is_some());
+                assert!(tokio::time::timeout(Duration::from_secs(2), request).await.unwrap().is_err());
+            }
+        }
     }
 
     #[tokio::test]

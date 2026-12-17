@@ -11,6 +11,8 @@ import styles from "./pointerDrag.module.css";
 export interface DragData {
   type: string;
   payload: string;
+  /** Lossless list of dragged paths for path drags (preserves POSIX filenames containing `\n`). */
+  paths?: readonly string[];
 }
 
 /** Project files dragged from the Project view: `payload` is the paths joined by `\n`, folders ending with `/`. */
@@ -156,7 +158,7 @@ export interface PointerDrop {
  * (an editor tab released outside the window detaches into a new window).
  */
 export function startPointerDrag(
-  e: { button: number; clientX: number; clientY: number; altKey: boolean },
+  e: { button: number; pointerType?: string; clientX: number; clientY: number; altKey: boolean },
   source: HTMLElement,
   data: DragData,
   opts: {
@@ -170,6 +172,11 @@ export function startPointerDrag(
      */
     ghostContext?: string;
     /**
+     * Builds the ghost node instead of cloning `source` — e.g. a compact list of the dragged names
+     * rather than the full-width row. `null` falls back to the clone. Placed at the press point.
+     */
+    ghost?: () => HTMLElement | null;
+    /**
      * Called when the pointer leaves the viewport while the drag is active; returning `true`
      * hands ownership to an OS drag and tears down the in-window drag ghost.
      */
@@ -177,6 +184,8 @@ export function startPointerDrag(
   } = {},
 ) {
   if (e.button !== 0 || (!opts.always && requiresAlt() && !e.altKey)) return;
+  // A finger panning a phone tree or tab strip must not start a desktop drag.
+  if (e.pointerType === "touch" && source.closest("[data-mobile-shell]")) return;
   const start = { x: e.clientX, y: e.clientY };
   let ghost: HTMLElement | null = null;
   let context: HTMLElement | null = null;
@@ -188,20 +197,26 @@ export function startPointerDrag(
       // press with no button held would otherwise start a phantom drag.
       if (!(ev.buttons & 1)) return onCancel();
       if (Math.hypot(ev.clientX - start.x, ev.clientY - start.y) < DRAG_THRESHOLD) return;
-      const r = source.getBoundingClientRect();
-      ghost = source.cloneNode(true) as HTMLElement;
-      ghost.removeAttribute("id");
-      ghost.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
+      const custom = opts.ghost?.() ?? null;
+      ghost = custom ?? (source.cloneNode(true) as HTMLElement);
       ghost.classList.add(styles.ghost!);
       ghost.setAttribute("aria-hidden", "true");
-      Object.assign(ghost.style, {
+      if (custom) {
         // Inline: the copied classes (a tab's `position: relative`) can load after `.ghost`.
-        position: "fixed",
-        left: `${r.left}px`,
-        top: `${r.top}px`,
-        width: `${r.width}px`,
-        height: `${r.height}px`,
-      });
+        Object.assign(ghost.style, { position: "fixed", left: `${start.x}px`, top: `${start.y}px` });
+      } else {
+        ghost.removeAttribute("id");
+        ghost.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
+        const r = source.getBoundingClientRect();
+        Object.assign(ghost.style, {
+          // Inline: the copied classes (a tab's `position: relative`) can load after `.ghost`.
+          position: "fixed",
+          left: `${r.left}px`,
+          top: `${r.top}px`,
+          width: `${r.width}px`,
+          height: `${r.height}px`,
+        });
+      }
       if (opts.ghostContext) {
         context = document.createElement("div");
         context.className = opts.ghostContext;
@@ -247,6 +262,7 @@ export function startPointerDrag(
     opts.onEnd?.(true);
   };
   const cleanup = () => {
+    window.removeEventListener("pointerdown", onCancel, true);
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
     window.removeEventListener("pointercancel", onCancel);
@@ -260,6 +276,7 @@ export function startPointerDrag(
     cleanup();
     opts.onEnd?.(dragged);
   };
+  window.addEventListener("pointerdown", onCancel, true);
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
   window.addEventListener("pointercancel", onCancel);

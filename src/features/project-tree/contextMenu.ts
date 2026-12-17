@@ -61,7 +61,6 @@ export const LOCAL_KEYS: Record<string, string> = {
   "project.cut": "Meta+X",
   "project.paste": "Meta+V",
   "project.copyAbsolutePath": "Meta+Shift+C",
-  "project.open": "F4",
 };
 
 export const keyLabel = (id: string) =>
@@ -213,9 +212,11 @@ function workspaceMemberItems(node: ProjectNode | null): MenuItem[] {
 export function contextMenuItems(
   nodes: ProjectNode[],
   at: MenuPoint = "center",
-  { outsideTree = false } = {},
+  {
+    outsideTree = false,
+    contributionContext = projectViewMenuGroupContext(nodes),
+  }: { outsideTree?: boolean; contributionContext?: MenuGroupContext } = {},
 ): MenuItem[] {
-  const contributionContext = projectViewMenuGroupContext(nodes);
   const hasVirtualFolder = nodes.some((n) => n.virtualFolder);
   if (hasVirtualFolder) {
     nodes = nodes.filter((n) => !n.virtualFolder);
@@ -300,7 +301,7 @@ export function contextMenuItems(
       id: "jumpToSource",
       label: "Jump to Source",
       icon: "edit",
-      shortcut: keyLabel("project.open"),
+      shortcut: shortcutLabel("project.open", "F4"),
       run: () => files.forEach((f) => void openFile(f.path)),
     },
     { kind: "separator" },
@@ -481,7 +482,7 @@ export function contextMenuItems(
     push(
       delegated("project.openModuleSettings", single.path, "Open Module Settings", {
         icon: "project-structure",
-        shortcut: isModuleNode(single) ? keyLabel("project.open") : undefined,
+        shortcut: isModuleNode(single) ? shortcutLabel("project.open", "F4") : undefined,
       }),
     );
   if (inProject && single && isLibraryNode(single))

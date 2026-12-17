@@ -39,6 +39,7 @@ pub(crate) struct ProviderSpec {
     pub args: Vec<String>,
     /// Number of trailing arguments added by the built-in agent's settings.
     pub additional_args_len: usize,
+    pub service: Option<ide_ai::ResolvedModel>,
     pub env: Vec<(String, String)>,
     /// How to sign in when the agent reports it needs authentication.
     pub login_hint: String,
@@ -109,6 +110,7 @@ fn builtins() -> Vec<ProviderSpec> {
             managed_cli: None,
             args: cmd[1..].iter().map(|a| (*a).to_owned()).collect(),
             additional_args_len: 0,
+            service: None,
             env: Vec::new(),
             login_hint: (*hint).into(),
             source: AgentSource::Builtin,
@@ -207,6 +209,13 @@ impl ProviderSpec {
         }
         if let Some(program) = self.managed_cli.take() {
             self.command = program;
+        } else if self.driver == Driver::Codex && self.command == "codex" {
+            let dirs = codex_install_dirs(&self.env, cwd);
+            if pick_newest {
+                self.command = crate::native::newest_install_in(&self.command, dirs);
+            } else if let Some(program) = crate::native::first_install_in(&self.command, dirs) {
+                self.command = program.to_string_lossy().into_owned();
+            }
         } else if pick_newest && self.driver != Driver::Acp {
             self.command = crate::native::newest_install(&self.command);
         }
@@ -222,13 +231,21 @@ impl ProviderSpec {
         self
     }
 
-    pub(crate) fn prepare_node(mut self, cwd: &Path) -> IdeResult<Self> {
-        let mut program = PathBuf::from(&self.command);
-        crate::node_runtime::prepare(&self.name, &mut program, &mut self.args, &mut self.env, cwd)?;
-        if program != Path::new(&self.command) {
-            self.command = program.to_string_lossy().into_owned();
+    pub(crate) fn with_model_service(mut self) -> IdeResult<Self> {
+        if let Some(service) = self.service.take() {
+            crate::model_services::configure(&service, &mut self)?;
         }
         Ok(self)
+    }
+
+    pub(crate) fn prepare_node(self, cwd: &Path) -> IdeResult<Self> {
+        let mut this = self.with_model_service()?;
+        let mut program = PathBuf::from(&this.command);
+        crate::node_runtime::prepare(&this.name, &mut program, &mut this.args, &mut this.env, cwd)?;
+        if program != Path::new(&this.command) {
+            this.command = program.to_string_lossy().into_owned();
+        }
+        Ok(this)
     }
 
     /// Resolves the executable, arguments, and environment to run this agent's interactive
@@ -323,14 +340,18 @@ impl ProviderSpec {
         let auto = auto.resolve_launch(cwd, false, true).command;
         let real = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let auto = real(Path::new(&auto));
-        let search = provider_search_path(&self.env);
+        let dirs = if builtin.driver == Driver::Codex {
+            codex_install_dirs(&self.env, cwd)
+        } else {
+            provider_search_dirs(&self.env)
+        };
         let found = managed
             .into_iter()
             .map(|p| {
                 let version = crate::native::install_version(&p);
                 (p, version, true)
             })
-            .chain(crate::native::installs_in(&builtin.command, &search).into_iter().map(|(p, v)| (p, v, false)));
+            .chain(crate::native::installs_in(&builtin.command, dirs).into_iter().map(|(p, v)| (p, v, false)));
         let mut seen = Vec::new();
         let installs = found
             .filter(|(p, ..)| {
@@ -644,11 +665,35 @@ fn render_login_hint(spec: &ProviderSpec, program: &Path, on_path: Option<&Path>
 
 /// The directories a bare agent command is looked up in: the agent's own `PATH` (from its
 /// environment), then the IDE's search path.
-fn provider_search_path(env: &[(String, String)]) -> std::ffi::OsString {
-    let own = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| std::ffi::OsString::from(v));
+fn provider_search_dirs(env: &[(String, String)]) -> Vec<PathBuf> {
+    let own =
+        env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| std::ffi::OsString::from(expand_home(v)));
     let search = ide_core::tool_path::search_path();
-    let dirs: Vec<PathBuf> = own.iter().chain(std::iter::once(&search)).flat_map(std::env::split_paths).collect();
-    std::env::join_paths(dirs).unwrap_or(search)
+    own.iter().chain(std::iter::once(&search)).flat_map(std::env::split_paths).collect()
+}
+
+fn codex_install_dirs(env: &[(String, String)], cwd: &Path) -> Vec<PathBuf> {
+    let home = env
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("CODEX_HOME"))
+        .map(|(_, value)| expand_home(value).into())
+        .or_else(|| ide_core::process::host_var_os_in(cwd, "CODEX_HOME"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::home_dir().map(|home| home.join(".codex")));
+    let mut dirs: Vec<_> = provider_search_dirs(env)
+        .into_iter()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| cwd.join(dir))
+        .collect();
+    // Codex updates this selection independently of the CLI on PATH.
+    let executable = if cfg!(windows) { "codex.exe" } else { "codex" };
+    if let Some(bin) = home.map(|home| cwd.join(home).join("packages/app-server-daemon/current/bin"))
+        && is_executable(&bin.join(executable))
+    {
+        dirs.push(bin);
+    }
+    dirs
 }
 
 pub(crate) fn render_shell_command<'a>(
@@ -757,7 +802,11 @@ pub(crate) fn describe_with_login(
         command_overridden: builtin.as_ref().is_some_and(|b| b.command != spec.command),
         command_editable: reason.is_none(),
         command_read_only_reason: reason,
-        installed: installed_with_env(spec.executable(), &spec.env),
+        installed: if spec.driver == Driver::Codex && spec.executable() == "codex" {
+            crate::native::first_install_in("codex", codex_install_dirs(&spec.env, cwd)).is_some()
+        } else {
+            installed_with_env(spec.executable(), &spec.env)
+        },
         cli_install_command: None,
         can_sign_in: spec.can_sign_in(cwd, terminal_auth_args),
         can_check_cli_update: spec.source == AgentSource::Builtin && crate::cli_update::package(&spec.id).is_some(),
@@ -985,6 +1034,11 @@ pub(crate) fn remove_custom(custom_dir: &Path, secrets: Option<&dyn EnvSecrets>,
         CustomAgent::read(&file).map_err(|_| IdeError::not_found(format!("there is no custom agent '{id}'")))?;
     if agent.registry.is_some() {
         return Err(IdeError::invalid(format!("{id} is installed from the ACP Registry; uninstall it there")));
+    }
+    if agent.base.is_some()
+        && let Some(store) = secrets
+    {
+        crate::model_services::detach(store, id)?;
     }
     match std::fs::remove_file(&file) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -1241,6 +1295,7 @@ pub(crate) fn load(custom_dir: Option<&Path>, secrets: Option<&dyn EnvSecrets>) 
             managed_cli: None,
             args: agent.args,
             additional_args_len: 0,
+            service: None,
             env,
             login_hint: "Sign in with the agent's own command line first.".into(),
             source,
@@ -1292,6 +1347,7 @@ pub(crate) fn load(custom_dir: Option<&Path>, secrets: Option<&dyn EnvSecrets>) 
                 managed_cli: None,
                 args,
                 additional_args_len: 0,
+                service: None,
                 env: agent.env.into_iter().collect(),
                 login_hint,
                 source: AgentSource::Custom,
@@ -1606,6 +1662,40 @@ mod tests {
             describe(&spec).login_hint.as_deref(),
             Some("Run `'/registry path/dist-package/cursor-agent' login` in a terminal.")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_auto_launch_compares_daemon_and_path_installations() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli/codex");
+        let home = "codex:home";
+        let daemon = dir.path().join(home).join("packages/app-server-daemon/current/bin/codex");
+        for (program, version) in [(&cli, "1000.0.0"), (&daemon, "1000.1.0")] {
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            std::fs::write(program, format!("#!/bin/sh\necho codex-cli {version}\n")).unwrap();
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut spec = builtin_spec("codex").unwrap();
+        spec.env = vec![("CODEX_HOME".into(), home.into()), ("PATH".into(), "cli".into())];
+        let launch = spec.clone().resolve_for_launch(dir.path());
+        assert_eq!(Path::new(&launch.command), daemon);
+        assert_eq!(launch.args, ["app-server"]);
+        assert!(
+            spec.executables(None, dir.path(), None)
+                .installs
+                .iter()
+                .any(|install| install.auto && Path::new(&install.path) == daemon)
+        );
+
+        let mut pinned = spec.clone();
+        pinned.command = cli.to_string_lossy().into_owned();
+        assert_eq!(Path::new(&pinned.resolve_for_launch(dir.path()).command), cli);
+
+        std::fs::remove_file(daemon).unwrap();
+        assert_eq!(Path::new(&spec.resolve_for_launch(dir.path()).command), cli);
     }
 
     #[test]
@@ -2001,6 +2091,42 @@ mod tests {
         fn keys(&self, prefix: &str) -> Vec<String> {
             self.0.lock().keys().filter(|k| k.starts_with(prefix)).cloned().collect()
         }
+    }
+
+    #[test]
+    fn model_services_survive_reload_without_changing_legacy_launch_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = MemorySecrets::default();
+        let s = Some(&secrets as &dyn EnvSecrets);
+        set_builtin_env(dir.path(), s, "claude", BTreeMap::from([("ANTHROPIC_MODEL".into(), "old".into())])).unwrap();
+        let copy = CustomAgentInput {
+            base: Some("claude".into()),
+            command: String::new(),
+            args: Vec::new(),
+            ..custom_input("work")
+        };
+        save_custom(dir.path(), s, &copy).unwrap();
+        let load_specs = || {
+            let mut specs = load(Some(dir.path()), s);
+            crate::model_services::attach(&secrets, &mut specs);
+            specs
+        };
+        let original = load_specs();
+        assert!(original.iter().all(|spec| spec.service.is_none()));
+        secrets.set("model-services/v1", &serde_json::json!({
+            "revision":"old","services":[{"id":"service","name":"My service","protocol":"anthropic",
+            "baseUrl":"https://example.org","model":"new","agents":["claude","work"],"apiKey":"test-only","hasKey":true}]
+        }).to_string()).unwrap();
+        let specs = load_specs();
+        for spec in specs.iter().filter(|spec| spec.base_id() == "claude") {
+            assert_eq!(spec.env, original.iter().find(|other| other.id == spec.id).unwrap().env);
+            let launch = spec.clone().with_model_service().unwrap();
+            assert!(launch.env.contains(&("ANTHROPIC_MODEL".into(), "new".into())));
+            assert!(launch.env.contains(&("ANTHROPIC_API_KEY".into(), "test-only".into())));
+        }
+        remove_custom(dir.path(), s, "work").unwrap();
+        save_custom(dir.path(), s, &copy).unwrap();
+        assert!(load_specs().iter().find(|spec| spec.id == "work").unwrap().service.is_none());
     }
 
     #[test]

@@ -19,16 +19,7 @@ import {
 } from "@codemirror/autocomplete";
 import { Compartment, EditorState, Facet, Prec, StateEffect, StateField, type Extension } from "@codemirror/state";
 import { PLSQL, PostgreSQL } from "@codemirror/lang-sql";
-import {
-  Decoration,
-  EditorView,
-  ViewPlugin,
-  WidgetType,
-  showPanel,
-  showTooltip,
-  type Panel,
-  type Tooltip,
-} from "@codemirror/view";
+import { Decoration, EditorView, ViewPlugin, WidgetType, showPanel, type Panel } from "@codemirror/view";
 import { useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { sqlEditorLanguage, type EditorDocContext } from "@/editor/api";
@@ -50,7 +41,8 @@ import {
   targetOf,
 } from "./model";
 import { loadSavedCatalog, offerIntrospection } from "./introspection";
-import { analyze, templateContexts, valuesSlot } from "./sql/analyze";
+import { analyze, templateContexts } from "./sql/analyze";
+import { valuesInfo } from "./valuesHints";
 import {
   shouldAutoCompleteSql,
   sqlCandidates,
@@ -817,11 +809,12 @@ function applyCandidate(c: SqlCandidate, driver: SqlDriver, sql: SqlText) {
     // A selected template placeholder is replaced, as CodeMirror's own string completions do.
     const sel = view.state.selection.main;
     if (to === sel.from) to = sel.to;
+    const escape = (value: string) => sql.escape?.(view.state, from, value) ?? value;
     if (c.snippet) {
-      snippet(c.snippet)(view, completion, from, to);
+      snippet(escape(c.snippet))(view, completion, from, to);
       return;
     }
-    const text = c.insert ?? c.label;
+    const text = escape(c.insert ?? c.label);
     if (!c.addFrom) {
       // Every cursor, so a template variable used twice (`$alias$`) follows along.
       view.dispatch({
@@ -837,8 +830,9 @@ function applyCandidate(c: SqlCandidate, driver: SqlDriver, sql: SqlText) {
     // Re-read the statement as it is now: the user may have typed on since the popup opened.
     const a = analyze(sql.text(view.state), to, driver);
     if (a.fromInsert !== null) {
-      const clause = ` ${a.lowerKeywords ? "from" : "FROM"} ${c.addFrom}`;
-      if (a.fromInsert <= to) changes[0]!.insert += clause;
+      const clause = escape(` ${a.lowerKeywords ? "from" : "FROM"} ${c.addFrom}`);
+      // Embedded SQL: the statement's end may not be a place in the host file's strings.
+      if (a.fromInsert <= to || (sql.at && !sql.at(view.state, a.fromInsert))) changes[0]!.insert += clause;
       else changes.push({ from: a.fromInsert, insert: clause });
     }
     view.dispatch({
@@ -1070,47 +1064,6 @@ const completeAfterTemplate = EditorView.updateListener.of((u) => {
     if (u.view.state.selection === u.state.selection) startCompletion(u.view);
   }, 0);
 });
-
-/** IDEA's parameter info inside `VALUES (…)`: the target columns, the current one in bold. */
-function valuesInfo(path: string) {
-  const compute = (state: EditorState): Tooltip | null => {
-    const sel = state.selection.main;
-    if (!sel.empty) return null;
-    const id = consoleSource(path);
-    const slot = valuesSlot(state.doc.toString(), sel.head, editorDriverOf(path));
-    if (!slot) return null;
-    const table = id
-      ? useDatabase
-          .getState()
-          .completion[id]?.tables.find((t) => t.name.toLowerCase() === slot.target.name.toLowerCase())
-      : undefined;
-    const names = slot.columns ?? table?.columns.map((c) => c.name) ?? [];
-    if (!names.length) return null;
-    const typeOf = (n: string) => table?.columns.find((c) => c.name.toLowerCase() === n.toLowerCase())?.dataType;
-    return {
-      pos: sel.head,
-      above: true,
-      create: () => {
-        const dom = document.createElement("div");
-        dom.className = "cm-openidea-db-params";
-        names.forEach((n, i) => {
-          if (i) dom.append(", ");
-          const span = document.createElement("span");
-          if (i === slot.index) span.className = "cm-openidea-db-param-current";
-          const type = typeOf(n);
-          span.textContent = type ? `${n}:${type}` : n;
-          dom.append(span);
-        });
-        return { dom };
-      },
-    };
-  };
-  return StateField.define<Tooltip | null>({
-    create: compute,
-    update: (value, tr) => (tr.docChanged || tr.selection ? compute(tr.state) : value),
-    provide: (f) => showTooltip.from(f),
-  });
-}
 
 export function consoleExtension(ctx: EditorDocContext): Extension {
   if (ctx.language !== SQL_LANGUAGE || ctx.virtual) return [];

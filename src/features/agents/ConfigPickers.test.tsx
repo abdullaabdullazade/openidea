@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentConfigOption } from "@/bindings";
+import { useFormFactor } from "@/platform/formFactor";
 import { setLocale, useI18n } from "@/platform/i18n";
 import {
   ComposerConfigPickers,
@@ -426,6 +427,45 @@ it("edits secondary settings from the compact popup and restores focus when dism
   expect(trigger).toHaveFocus();
 });
 
+it.each([
+  ["mode", "Mode", "full-access", "Full Access", "ask"],
+  ["permissions", "Allow All", "on", "On", "off"],
+  ["approval", "Approvals", "bypass", "Bypass approvals", "ask"],
+])("keeps %s in the phone's model sheet with a single toolbar button", (category, name, on, label, off) => {
+  const previous = useFormFactor.getState();
+  useFormFactor.setState({ formFactor: "phone", touch: true });
+  try {
+    const onChange = vi.fn();
+    const model = { ...config([value("gpt", "GPT")]), current: "gpt" };
+    const permission = { ...config([value(off), value(on, label)], category), id: category, name, current: off };
+    const view = render(
+      <ComposerConfigPickers
+        agentName="Codex"
+        agentPicker={() => null}
+        config={[model, permission]}
+        values={{ [category]: on }}
+        onChange={onChange}
+      />,
+    );
+    const trigger = screen.getByRole("button");
+    expect(trigger).toHaveAccessibleName("Agent settings: GPT");
+    expect(trigger).toHaveAccessibleDescription();
+    trigger.focus();
+    fireEvent.click(trigger);
+    const sheet = screen.getByRole("dialog", { name: "Agent settings" });
+    const picker = within(sheet).getByRole("button", { name });
+    expect(picker).toHaveTextContent(label);
+    fireEvent.click(picker);
+    fireEvent.click(screen.getByRole("option", { name: off }));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(category, off);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(trigger).toHaveFocus();
+    view.unmount();
+  } finally {
+    useFormFactor.setState(previous);
+  }
+});
+
 describe("model settings", () => {
   const copilotConfig = (effortLevels: string[] | null = ["low", "medium", "high", "xhigh"]): AgentConfigOption[] => [
     {
@@ -566,6 +606,44 @@ describe("model settings", () => {
       for (const name of ["Low", "Medium", "Extra high", "Max", "Ultra"])
         expect(within(levels).getByRole("option", { name })).toBeInTheDocument();
       expect(within(levels).queryByText(/低|高|最大值/)).not.toBeInTheDocument();
+    } finally {
+      useI18n.setState({ texts: previous });
+    }
+  });
+
+  it.each([
+    ["Run a dynamic workflow on every task, at any effort level", "超级模式", true],
+    ["Dynamic workflows on every task, at any effort level", "Ultracode", false],
+  ] as const)("keeps the native Claude switch distinct from ACP for %s", (description, label, native) => {
+    const previous = useI18n.getState().texts;
+    useI18n.setState({ texts: { ...previous, Ultracode: "超级模式", [description]: "动态工作流" } });
+    try {
+      const config = [
+        ...copilotConfig().filter((o) => o.category !== "thought_level"),
+        {
+          id: "ultracode",
+          name: "Ultracode",
+          category: "model_config",
+          description,
+          current: "false",
+          via: "option" as const,
+          boolean: true,
+          values: [value("false", "Off"), value("true", "On")],
+        },
+      ];
+      const onChange = vi.fn();
+      render(<ConfigPickers config={config} onChange={onChange} />);
+      fireEvent.click(screen.getByRole("button", { name: `Model settings: ${label}: Off` }));
+      const dialog = within(screen.getByRole("dialog"));
+      const toggle = dialog.getByRole("switch", { name: label });
+      expect(toggle).toHaveAttribute("aria-checked", "false");
+      if (native) expect(dialog.getByText("动态工作流")).toBeVisible();
+      else {
+        expect(dialog.getByText(label)).toHaveAttribute("title", description);
+        expect(dialog.queryByText("动态工作流")).toBeNull();
+      }
+      fireEvent.click(toggle);
+      expect(onChange).toHaveBeenCalledExactlyOnceWith("ultracode", "true");
     } finally {
       useI18n.setState({ texts: previous });
     }

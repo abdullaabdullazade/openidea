@@ -51,6 +51,18 @@ pub enum McpUiRequest {
         path: crate::IpcPath,
         line: Option<u32>,
         column: Option<u32>,
+        /// 1-based end of the range to select, exclusive; the window and the host may be of
+        /// different builds in remote development, so the newer fields default.
+        #[serde(default)]
+        end_line: Option<u32>,
+        #[serde(default)]
+        end_column: Option<u32>,
+        /// `None` preserves agent focus and otherwise focuses the editor.
+        #[serde(default)]
+        focus: Option<bool>,
+        /// `None` opens a regular tab.
+        #[serde(default)]
+        preview: Option<bool>,
     },
     AgentRun {
         name: String,
@@ -70,16 +82,10 @@ pub enum McpUiRequest {
     },
     /// Sets one line breakpoint in the window's own list, by absolute editor path. The window
     /// applies the edit to its current list, so a user's pending edit is not overwritten.
-    SetBreakpoint {
-        path: String,
-        breakpoint: McpBreakpoint,
-    },
+    SetBreakpoint { path: String, breakpoint: McpBreakpoint },
     /// Removes breakpoints from the window's own list. With no path, removes every line
     /// breakpoint; with a path but no line, removes all of that file's breakpoints.
-    RemoveBreakpoints {
-        path: Option<String>,
-        line: Option<u32>,
-    },
+    RemoveBreakpoints { path: Option<String>, line: Option<u32> },
     /// Flushes the editor's pending breakpoint syncs before an agent reads the backend list.
     FlushBreakpoints,
 }
@@ -117,6 +123,8 @@ pub enum IdeEvent {
     McpBackgroundProjectsChanged,
     /// A phone paired with this desktop, connected, disconnected or was removed.
     MobileDevicesChanged,
+    /// The embedded web server started or stopped (any window may show its state).
+    WebServerStatusChanged,
     /// Agent automations, run history, or session schedules changed on the host.
     AutomationsChanged,
     /// A window entered or left full screen, itself or as a member of a full-screen window group.
@@ -139,6 +147,10 @@ pub enum IdeEvent {
         root: crate::IpcPath,
         trusted: bool,
     },
+    /// What the project's Android SDK is, or what it lacks, may have changed (Settings › Android).
+    AndroidSdkChanged {
+        root: crate::IpcPath,
+    },
     /// The project's direnv environment (`.envrc`) could not be loaded, or a file it is read
     /// from changed and it can be reloaded.
     Direnv {
@@ -148,6 +160,14 @@ pub enum IdeEvent {
     /// The project's `flutter daemon` changed state, or a device came or went.
     FlutterDevices {
         list: FlutterDeviceList,
+    },
+    /// The Unity Editor that has the project open started, stopped, or changed state.
+    UnityEditor {
+        state: UnityEditorState,
+    },
+    /// The running Unity Editor's com.unity.pipeline service changed state.
+    UnityPipeline {
+        state: UnityPipelineState,
     },
     /// Files or directories changed on disk (after debouncing, ignore rules applied).
     FsChanged {
@@ -257,6 +277,11 @@ pub enum IdeEvent {
     },
     /// Git status / branch information should be refreshed.
     VcsChanged {
+        root: crate::IpcPath,
+    },
+    /// A mailmap of the repository at `root` changed: the Log shows other authors for the same
+    /// commits and its User filter matches others.
+    MailmapChanged {
         root: crate::IpcPath,
     },
     LanguageServer {
@@ -451,6 +476,65 @@ pub struct FlutterDeviceList {
     pub emulators: Vec<FlutterEmulator>,
 }
 
+/// The connection to the Unity Editor that has the project open (its OpenIDEA package answers).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum UnityEditorState {
+    /// No Unity Editor has the project open.
+    #[default]
+    NotRunning,
+    /// Unity runs without an answer: no package, an older one, or another script editor selected.
+    NotConnected,
+    /// Unity answered a moment ago: it reloads scripts, enters Play mode or is busy.
+    Reconnecting,
+    Connected {
+        playing: bool,
+        paused: bool,
+        compiling: bool,
+        /// The scripts don't compile, so Unity refuses to enter Play mode.
+        compile_errors: bool,
+    },
+}
+
+/// Unity Editor play mode, as the pipeline service reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum UnityPlayMode {
+    #[default]
+    Stopped,
+    Playing,
+    Paused,
+}
+
+/// The running Unity Editor's com.unity.pipeline service for the project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum UnityPipelineState {
+    /// No pipeline service answers for this project.
+    #[default]
+    NotConnected,
+    /// The service answered before and is restarting or reloading the domain.
+    Reconnecting,
+    Connected {
+        play_mode: UnityPlayMode,
+        compiling: bool,
+        /// Unity is reloading the editor domain after compiling or entering Play mode.
+        domain_reload: bool,
+    },
+}
+
+/// The outcome of a Recompile Scripts command sent through the pipeline service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum UnityRecompileResult {
+    Completed,
+    UpToDate,
+    Failed {
+        /// Number of compiler errors Unity reported.
+        errors: u32,
+    },
+}
+
 /// See [`IdeEvent::Direnv`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -487,12 +571,16 @@ pub enum LspRefreshKind {
     CodeLens,
     /// An import or classpath update may have changed inheritance search results.
     Inheritance,
+    /// A Java import completed. The resolved libraries may have changed.
+    JavaClasspath,
     /// The Dart server published a document's Flutter outline.
     FlutterOutline,
     /// Spring bean markers of open documents may have changed.
     SpringBeanMarkers,
     /// Spring AOP markers of open documents may have changed.
     SpringAopMarkers,
+    /// Spring event markers of open documents may have changed.
+    SpringEventMarkers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -674,6 +762,17 @@ mod tests {
             json!({"kind": "jvmBackend", "state": {"kind": "degraded", "detail": "x"}})
         );
         assert_eq!(serde_json::to_value(DebugEvent::Capabilities).unwrap(), json!({"kind": "capabilities"}));
+    }
+
+    #[test]
+    fn open_file_request_without_range_focus_and_preview_still_parses() {
+        let request: McpUiRequest =
+            serde_json::from_value(json!({"type": "openFile", "path": "/p/a.rs", "line": 1, "column": 1})).unwrap();
+        let McpUiRequest::OpenFile { line, column, end_line, end_column, focus, preview, .. } = request else {
+            panic!("not an openFile request");
+        };
+        assert_eq!((line, column), (Some(1), Some(1)));
+        assert_eq!((end_line, end_column, focus, preview), (None, None, None, None));
     }
 
     #[test]

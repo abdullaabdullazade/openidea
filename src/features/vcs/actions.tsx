@@ -64,10 +64,12 @@ import { canRevertResolved, gotoConflict, resolveAtCaret, revertResolved, showCo
 import { focusedDiffNavigator } from "./diffNavigator";
 import { diffBlamePane, toggleDiffBlame } from "./diffBlame";
 import { showDiffWindow } from "./DiffWindow";
+import type { DiffWindowMove } from "./diffPlacement";
 import { closeOpenDiffDialog } from "./diffDialog";
 import {
   taggedDiff,
   changeNodeDiffData,
+  isReviewDiff,
   openDiff,
   openVcsDiff,
   stagingGutterDiffData,
@@ -348,13 +350,19 @@ async function showSourceDiff(source: DiffSource) {
 async function showSourceDiffInNewWindow(source: DiffSource) {
   const data = await source.diff?.();
   if (data) await movedToDiffWindow(data);
-  else if (source.show) await source.show();
+  else if (source.show) await source.show({ newWindow: true });
   else notifySelectChangedFile();
 }
 
-/** Opens `data`'s diff window and dismisses the front diff dialog it replaces. */
-async function movedToDiffWindow(data: DiffData) {
-  if (await showDiffWindow(data, () => void openDiff(data, { preview: true }))) closeOpenDiffDialog();
+function windowDiff(arg: unknown) {
+  return arg && typeof arg === "object" && "left" in arg && "right" in arg
+    ? (arg as DiffData)
+    : focusedDiffNavigator()?.viewer?.()?.data;
+}
+
+/** Dismiss the original dialog or tab only once its replacement window opens. */
+async function movedToDiffWindow(data: DiffData, onWindowOpened = closeOpenDiffDialog) {
+  if (await showDiffWindow(data, () => void openDiff(data, { preview: true }))) onWindowOpened();
 }
 /**
  * Like {@link selectedPaths}, but the Project view's selection counts only while the tree has
@@ -981,12 +989,20 @@ export function registerVcsActions(): () => void {
       icon: "diff",
       when: VCS,
       keyWhen: "!editorTextFocus",
+      enabled: ({ arg }) => {
+        if (arg && typeof arg === "object" && "moveDiff" in arg) return !isReviewDiff((arg as DiffWindowMove).moveDiff);
+        const data = windowDiff(arg);
+        return !data || !isReviewDiff(data);
+      },
       run: ({ arg, ctx }) => {
-        const requested = arg && typeof arg === "object" && "left" in arg && "right" in arg ? (arg as DiffData) : null;
+        if (arg && typeof arg === "object" && "moveDiff" in arg) {
+          const { moveDiff, onWindowOpened } = arg as DiffWindowMove;
+          return movedToDiffWindow(moveDiff, onWindowOpened);
+        }
         // A view with changes of its own (two revisions, a shelf, a stash) shows its selection.
         const source = arg === undefined ? focusedDiffSource() : null;
         if (source) return showSourceDiffInNewWindow(source);
-        const viewed = requested ?? focusedDiffNavigator()?.viewer?.()?.data;
+        const viewed = windowDiff(arg);
         const paths = focusedSelection(arg, ctx);
         const path = paths[0];
         if (!viewed && arg === undefined && path && !statusOf(path)) return notifyNoLocalChanges(path);

@@ -11,6 +11,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ClipboardEvent as ReactClipboardEvent,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -21,6 +22,7 @@ import { createPortal } from "react-dom";
 import clsx from "clsx";
 import type { FileEntry } from "@/bindings";
 import { revealRange, useEditorRegistry } from "@/editor/api";
+import { useDocMeta } from "@/editor/core/model/document";
 import { closeFilePreview, openPopup } from "@/editor/lsp/popupStore";
 import { executeAction, getAction, isActionEnabled } from "@/platform/actions";
 import { formatDateTime } from "@/platform/dateFormat";
@@ -34,6 +36,7 @@ import { isMacHost, macStroke, strokeOf } from "@/platform/keymap";
 import {
   OWNS_FILE_DROP,
   getFileDecoration,
+  maybeEditorService,
   opensExternally,
   menuGroupItems,
   prepareMenuGroups,
@@ -79,6 +82,7 @@ import {
   useProjectPresentation,
   type BuildPresentation,
 } from "@/platform/projectPresentation";
+import { projectLocation, useRemote } from "@/platform/remote";
 import { relativePath, useProject } from "@/platform/project";
 import { folderKind } from "./folderKind";
 import { PROJECT_TYPES, projectTypeFolderBadge } from "@/ui/projectType";
@@ -128,6 +132,7 @@ import {
   loadVisibleDirs,
   loadOutline,
   previewTabEnabled,
+  reloadLoadedDirs,
   revealPath,
   segmentTarget,
   selectModel,
@@ -139,6 +144,7 @@ import {
   type Editing,
 } from "./store";
 import { ancestorsInTree } from "./projectViewProjection";
+import { UnityNotice } from "./UnityNotice";
 import styles from "./ProjectView.module.css";
 import { webResourceRoots } from "@/platform/projectFacets";
 
@@ -447,7 +453,7 @@ const Row = memo(function Row({
     deco.icon ??
     (projectType && !typeBadge
       ? projectType === "maven"
-        ? "maven-module"
+        ? "module"
         : PROJECT_TYPES[projectType].icon
       : node.dir || node.placeholder || node.icon
         ? iconFor(node, roots, root, build, detected, expanded, holdsOpen, libraryDir, webRoots)
@@ -570,7 +576,11 @@ function DecorationSuffix({ segments, color }: DecorationSuffixProps) {
                 ...(s.color ? { color: s.color } : null),
                 ...(s.fontWeight ? { fontWeight: s.fontWeight } : null),
                 ...(s.fontStyle ? { fontStyle: s.fontStyle } : null),
-                ...(s.textDecoration ? { textDecoration: s.textDecoration } : null),
+                // WebKit takes a decoration with a style or colour only through the prefixed property.
+                ...(s.textDecoration
+                  ? ({ textDecoration: s.textDecoration, WebkitTextDecoration: s.textDecoration } as CSSProperties)
+                  : null),
+                ...(s.textDecorationThickness ? { textDecorationThickness: s.textDecorationThickness } : null),
               }
             : undefined;
         return (
@@ -644,11 +654,32 @@ interface FolderDropTarget {
   hoverKey: string;
 }
 
+/**
+ * Drag auto-scroll step for a pointer near the top or bottom edge of the scroller.
+ * The top zone starts below the sticky folders, which cover the first rows.
+ *
+ * @param pointerY - Pointer position in viewport coordinates.
+ * @param rect - Vertical bounds of the scroller.
+ * @param stickyHeight - Height of the sticky folder stack, 0 when none.
+ * @returns -8 to scroll up, 8 to scroll down, 0 outside both zones.
+ */
+export function edgeScrollDelta(pointerY: number, rect: { top: number; bottom: number }, stickyHeight: number): number {
+  const topZoneStart = rect.top + stickyHeight;
+  if (pointerY >= topZoneStart && pointerY < topZoneStart + 24) {
+    return -8;
+  }
+  if (pointerY > rect.bottom - 24) {
+    return 8;
+  }
+  return 0;
+}
+
 /** The hovered row and the folder it drops into. */
 function folderAt(container: HTMLElement | null, x: number, y: number): FolderDropTarget | null {
   if (!container) return null;
   const el = document.elementFromPoint(x, y);
   if (!el || !container.contains(el)) return null;
+  // A pinned (sticky) row resolves to its folder: dropping into it is meaningful, unlike reordering onto its copy.
   const row = el.closest("[data-row]");
   const content =
     (row ?? el).querySelector<HTMLElement>("[data-project-path]") ?? el.closest<HTMLElement>("[data-project-path]");
@@ -683,6 +714,9 @@ async function allFolders(paths: readonly string[]): Promise<boolean> {
 }
 
 // ---------------------------------------------------------------------------
+
+const activeTabPath = () => maybeEditorService()?.activeInput?.()?.path ?? null;
+const subscribeActiveTab = (fn: () => void) => maybeEditorService()?.onActiveInputChange?.(fn) ?? (() => {});
 
 export function ProjectView() {
   const txTemplate = useTxTemplate();
@@ -738,6 +772,7 @@ export function ProjectView() {
   const info = useMemo(() => visibleInfo(model, expanded), [model, expanded]);
   const mode = useProjectTree((s) => s.mode);
   const unity = useProjectTree((s) => s.unity);
+  const unityLocation = useRemote(() => unity && projectLocation(root));
   const outlines = useProjectTree((s) => s.outlines);
   const showMembers = options.showMembers;
 
@@ -812,10 +847,34 @@ export function ProjectView() {
       handle.current?.scrollIntoView(editing.kind === "new" ? editing.parent + PLACEHOLDER_SUFFIX : editing.key);
   }, [editing]);
 
-  // Autoscroll from source: follow the active editor.
-  const activePath = useEditorRegistry((s) => s.active?.ctx.path ?? null);
+  // Autoscroll from source: follow the active editor, under its tab's own spelling of the path
+  // (a file opened through a symlink).
+  const editorPath = useEditorRegistry((s) => s.active?.ctx.path);
+  const editorDoc = useEditorRegistry((s) => s.active?.ctx.doc);
+  const tabPath = useSyncExternalStore(subscribeActiveTab, activeTabPath);
+  const tabDoc = useDocMeta((s) => (tabPath ? s[tabPath]?.doc : undefined));
+  const activePath = tabDoc != null && tabDoc === editorDoc ? tabPath : editorPath;
   useEffect(() => {
-    if (options.autoscrollFromSource && activePath) revealPath(activePath, false);
+    if (!options.autoscrollFromSource || !activePath) return;
+    const tree = useProjectTree.getState();
+    const parent = parentOf(activePath);
+    const entries = tree.listings.get(parent);
+    // Save As can switch the tab before the watcher reports the new file. Refresh a stale
+    // listing once, before reveal falls back to the closest visible ancestor.
+    if (
+      entries &&
+      !selectModel(tree).keyOfPath.has(activePath) &&
+      !entries.some((entry) => entry.path === activePath)
+    ) {
+      let cancelled = false;
+      void reloadLoadedDirs([parent]).then(() => {
+        if (!cancelled) revealPath(activePath, false);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    revealPath(activePath, false);
   }, [activePath, options.autoscrollFromSource]);
 
   const isExpandable = useCallback(
@@ -870,10 +929,11 @@ export function ProjectView() {
     setExpanded(next);
   }, []);
 
-  const onSelectionChange = useCallback((next: Set<string>, lead: ProjectNode | null) => {
+  const onSelectionChange = useCallback((next: Set<string>, lead: ProjectNode | null, reason?: "contextMenu") => {
     setSelection(next, lead?.key ?? null);
     const { options: o } = useProjectTree.getState();
     if (
+      reason === "contextMenu" ||
       revealing.current ||
       !o.autoscrollToSource ||
       !lead ||
@@ -921,12 +981,14 @@ export function ProjectView() {
     if (target.every((n) => n.group && !n.virtualFolder) || target.some((n) => n.member)) return;
     // Contributed groups and collapsed library folders may read the filesystem first (bounded wait).
     const at = { x: e.clientX, y: e.clientY };
+    // The same context reaches the contributions' preparation and their items.
+    const contributionContext = projectViewMenuGroupContext(target);
     void Promise.all([
-      prepareMenuGroups("projectView", projectViewMenuGroupContext(target)),
+      prepareMenuGroups("projectView", contributionContext),
       prepareLibraryTargets(target.filter((n) => !n.virtualFolder)),
     ]).then(() => {
       if (useProjectTree.getState().mode !== state.mode) return;
-      const items = contextMenuItems(target, at);
+      const items = contextMenuItems(target, at, { contributionContext });
       if (items.length) showContextMenu(at, items);
     });
   }, []);
@@ -968,6 +1030,7 @@ export function ProjectView() {
     if (e.button === 0) dragged.current = false;
     if (
       e.button !== 0 ||
+      (e.pointerType === "touch" && e.currentTarget.closest("[data-mobile-shell]")) ||
       node.member ||
       node.placeholder ||
       node.readOnly ||
@@ -1028,7 +1091,9 @@ export function ProjectView() {
       frame = 0;
       if (!scroller || !pointer || !inside(pointer)) return;
       const r = scroller.getBoundingClientRect();
-      const delta = pointer.y < r.top + 24 ? -8 : pointer.y > r.bottom - 24 ? 8 : 0;
+      // The stack, not its zero-height host; hidden (0) while nothing is pinned.
+      const stickyHeight = scroller.querySelector<HTMLElement>("[data-tree-sticky-stack]")?.offsetHeight ?? 0;
+      const delta = edgeScrollDelta(pointer.y, r, stickyHeight);
       const before = scroller.scrollTop;
       scroller.scrollTop = Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, before + delta));
       held = scroller.scrollTop;
@@ -1063,9 +1128,11 @@ export function ProjectView() {
         paths = nodes.filter((n) => !n.root).map((n) => n.path);
         outNodes = nodes.filter((n) => !n.group && !n.root);
         if (!nodes.length) return cleanup();
+        const dragPaths = nodes.map((n) => (n.dir ? `${n.path}/` : n.path));
         files = dragSession({
           type: FILES_DRAG,
-          payload: nodes.map((n) => (n.dir ? `${n.path}/` : n.path)).join("\n"),
+          payload: dragPaths.join("\n"),
+          paths: dragPaths,
         });
         // WebKit will not autoscroll a hidden axis, so the overlay thumb stays put
         // instead of tracking the autoscroll/keep() fight (#7155).
@@ -1131,6 +1198,7 @@ export function ProjectView() {
         overflowLocked = false;
         setOverflowX("");
       }
+      window.removeEventListener("pointerdown", cleanup, true);
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", cleanup);
@@ -1140,6 +1208,8 @@ export function ProjectView() {
       setDropTarget(null);
       setDrag(null);
     };
+    // WebKit can leave a compatibility mouse press after a tap. Never carry it into the next gesture.
+    window.addEventListener("pointerdown", cleanup, true);
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
     window.addEventListener("pointercancel", cleanup);
@@ -1276,7 +1346,7 @@ export function ProjectView() {
           webRoots={webRoots}
           label={fileLabel(node)}
           matches={state.matches}
-          editing={editing}
+          editing={state.sticky ? null : editing}
           cut={cutPaths.has(node.path)}
           dropTarget={dropTarget === node.key}
           note={node.note}
@@ -1331,10 +1401,8 @@ export function ProjectView() {
       onCut={(e) => onClipboard(e, "project.cut")}
       onPaste={(e) => onClipboard(e, "project.paste")}
     >
-      {mode === "unity" && unity && !unity.projects.length && (
-        <div className={styles.unityNotice} role="status">
-          {tx`C# project files are missing. In Unity, select an external script editor in Preferences > External Tools, then regenerate project files.`}
-        </div>
+      {mode === "unity" && unity && unityLocation && (
+        <UnityNotice key={unityLocation} location={unityLocation} unity={unity} onDone={focusTree} />
       )}
       {!model.roots.length && (
         <div className={styles.empty}>
@@ -1342,12 +1410,14 @@ export function ProjectView() {
         </div>
       )}
       <Tree<ProjectNode>
+        stickyScroll
         horizontalScroll={options.horizontalScroll}
         // Windows and Linux keep the native horizontal scrollbar, visible while the tree overflows.
         overlayHorizontalScrollbar={isMacHost()}
         speedSearchAbove
         aria-label="Project"
         focusContext="projectViewFocus"
+        jumpToSourceAction="project.open"
         handleRef={setTreeHandle}
         roots={model.roots}
         getKey={getKey}
@@ -1369,6 +1439,7 @@ export function ProjectView() {
         selected={selected}
         onSelectionChange={onSelectionChange}
         onActivate={onActivate}
+        showPhoneMenu={(n) => !n.placeholder && !n.member && (!n.group || !!n.virtualFolder)}
         onContextMenu={onContextMenu}
       />
       {drag &&

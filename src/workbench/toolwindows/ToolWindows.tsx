@@ -918,6 +918,7 @@ const LATE_FOCUS_MS = 5000;
 /** One tool window: header and content. The phone shell shows it as a page. */
 export function ToolWindowView({ tw, hidden }: { tw: ToolWindowContribution; hidden: boolean }) {
   const ref = useRef<HTMLElement>(null);
+  const asPage = useContext(ToolWindowAsPage);
   const focusRequest = useToolWindowLayout((s) => s.focusRequest);
   const [ownHeader, setOwnHeader] = useState(false);
   const frame = useMemo(() => ({ tw, setOwnHeader }), [tw]);
@@ -939,6 +940,9 @@ export function ToolWindowView({ tw, hidden }: { tw: ToolWindowContribution; hid
       const root = ref.current;
       if (!root) return;
       const body = root.querySelector<HTMLElement>("[data-toolwindow-body]");
+      // Content that took focus itself while opening (the agent composer after Send to Agent) keeps it.
+      const active = root.ownerDocument.activeElement;
+      if (body && active instanceof HTMLElement && active !== body && body.contains(active)) return;
       // Like IDEA, activation focuses visible content (a field, list or tree), never a button,
       // link, or hidden / inert target: a scripted focus on a button draws its focus ring, and
       // focusing a hidden element (e.g. a file input or inactive tab panel) is a silent no-op
@@ -954,7 +958,12 @@ export function ToolWindowView({ tw, hidden }: { tw: ToolWindowContribution; hid
       const contentTarget = () =>
         [...(body?.querySelectorAll<HTMLElement>("[data-autofocus]") ?? [])].find(isVisibleTarget) ??
         [...(body?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])].find(
-          (el) => !el.matches('button, a[href], [role="button"], [role="link"]') && isVisibleTarget(el),
+          (el) =>
+            !el.matches('button, a[href], [role="button"], [role="link"]') &&
+            // On a phone, uncovering a list during Back must not bring up the keyboard.
+            // An explicit data-autofocus above still works for views such as the terminal.
+            !(asPage && (el.isContentEditable || el.matches('input, textarea, select, [role="textbox"]'))) &&
+            isVisibleTarget(el),
         );
       const target = contentTarget();
       if (target || !body) {
@@ -980,7 +989,7 @@ export function ToolWindowView({ tw, hidden }: { tw: ToolWindowContribution; hid
       cancelAnimationFrame(raf);
       stop();
     };
-  }, [focusRequest, tw.id, hidden]);
+  }, [asPage, focusRequest, tw.id, hidden]);
 
   return (
     <section

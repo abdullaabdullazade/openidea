@@ -16,18 +16,18 @@
  * - uses the clipboard, when the plugin was granted `clipboard`;
  * - passes on IDE shortcuts it doesn't handle itself (Save, Close…).
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { tx } from "@/platform/i18n";
 import { dispatchForwardedKey } from "@/platform/keymap";
 import { useProject } from "@/platform/project";
-import { subscribeTheme, themeKey } from "@/platform/themeWatch";
+import { bindFrameMessages, postToFrame } from "@/platform/popupFrame";
 import { EmptyState, Spinner } from "@/ui";
-import { editorService, registerFontZoomSurface } from "@/workbench/contributions";
+import { editorService, registerFontZoomSurface, usePaneShown } from "@/workbench/contributions";
 import { notifyFocusElement } from "@/workbench/focus";
 import { ToolWindowCornerActions, useOwnToolWindowHeader } from "@/workbench/toolwindows/ToolWindows";
 import { pluginsBackend, type FileFilter } from "../backend";
 import { errorText, usePlugins } from "../store";
-import { FRAME_TAG, HEADERLESS_CORNER_INSET, frameTheme, frameThemeMessage } from "./frame";
+import { FRAME_TAG, HEADERLESS_CORNER_INSET, frameTheme, frameThemeMessage, useFrameThemeUpdates } from "./frame";
 import { syncContentTabSession } from "./contentEditor";
 import {
   PLUGIN_CONTENT_EDITOR_KIND,
@@ -42,6 +42,7 @@ import { logTabData } from "./logTab";
 import { webPtyBackend } from "./ptyBackend";
 import { onViewMessage } from "./viewStore";
 import { ptyBridge } from "./ptyBridge";
+import { installWebViewFileDrop } from "./webviewFileDrop";
 import styles from "./PluginView.module.css";
 
 /** One change of a document, in UTF-16 offsets of the text it applies to. */
@@ -181,6 +182,7 @@ export const WEB_TAB_QUERY = "openidea=web-tab";
 /** A plugin dialog's frame: its page can close the dialog (`openidea.dialog.close()`). */
 export interface FrameDialog {
   close(): void;
+  takesFocus?: boolean;
 }
 
 /** Snapshot exposed via `openidea.tab.get()` and `openidea.tab.onChange(fn)` (API 1.23). */
@@ -351,10 +353,17 @@ export function WebView({
 }: WebViewProps) {
   const plugin = usePlugins((s) => s.plugins.find((p) => p.id === pluginId));
   const page = usePageUrl(pluginId, view, plugin);
+  const shown = usePaneShown();
   const [loadedPage, setLoadedPage] = useState<PageState | null>(null);
+  const [fileDropPage, setFileDropPage] = useState<PageState | null>(null);
+  const pageRef = useRef<PageState | null>(page);
+  useLayoutEffect(() => {
+    pageRef.current = page;
+  }, [page]);
   const loadedPageRef = useRef<PageState | null>(null);
   const ownHeader = !document && header === "none";
   const headless = ownHeader && page !== null && "url" in page && loadedPage === page;
+  const fileDropEnabled = !overlay && page !== null && "url" in page && fileDropPage === page;
   useOwnToolWindowHeader(headless);
   const hasCode = plugin?.hasCode ?? false;
   const eventEditor = useMemo(
@@ -367,6 +376,7 @@ export function WebView({
   useEffect(() => {
     anyActionRef.current = anyAction;
   }, [anyAction]);
+  const wrap = useRef<HTMLDivElement>(null);
   const frame = useRef<HTMLIFrameElement>(null);
   const onTextRef = useRef(onText);
   useEffect(() => {
@@ -374,7 +384,7 @@ export function WebView({
   }, [onText]);
 
   const post = useCallback((message: object, transfer: Transferable[] = []) => {
-    frame.current?.contentWindow?.postMessage({ tag: FRAME_TAG, ...message }, "*", transfer);
+    postToFrame(frame.current, { tag: FRAME_TAG, ...message }, transfer);
   }, []);
   useEffect(() => {
     const host = frame.current;
@@ -388,8 +398,7 @@ export function WebView({
     }
     post(frameThemeMessage(t));
   }, [ownHeader, post]);
-  const theme = useSyncExternalStore(subscribeTheme, themeKey, () => "");
-  useEffect(postTheme, [theme, postTheme]);
+  useFrameThemeUpdates(postTheme);
 
   // The document's changes made elsewhere.
   useEffect(() => document?.subscribe((state) => post({ document: state })), [document, post]);
@@ -639,9 +648,12 @@ export function WebView({
         args?: unknown;
         key?: unknown;
         focus?: unknown;
+        fileDrop?: unknown;
       } | null;
       if (m?.tag !== FRAME_TAG) return;
-      if (m.focus === true) {
+      if (typeof m.fileDrop === "boolean") {
+        if (!overlay) setFileDropPage(m.fileDrop ? pageRef.current : null);
+      } else if (m.focus === true) {
         const tryNotify = (): boolean => {
           const f = frame.current;
           if (!f) return true;
@@ -693,14 +705,14 @@ export function WebView({
         }
       }
     };
-    window.addEventListener("message", onMessage);
+    const stopMessages = bindFrameMessages(() => frame.current, onMessage);
     const off = currentFrame
       ? webTab
         ? webTab.onMessage(deliverText)
         : onViewMessage(pluginId, view, deliverText, { frame: true })
       : () => {};
     return () => {
-      window.removeEventListener("message", onMessage);
+      stopMessages();
       off();
       offContentSender();
       ptys.close();
@@ -725,12 +737,20 @@ export function WebView({
     page,
   ]);
 
+  useEffect(() => {
+    if (!fileDropEnabled || !shown || overlay) return;
+    const wrapEl = wrap.current;
+    const frameEl = frame.current;
+    if (!wrapEl || !frameEl) return;
+    return installWebViewFileDrop(wrapEl, frameEl, post);
+  }, [fileDropEnabled, shown, overlay, page, post]);
+
   // A dialog's page is all its content: the frame takes the focus the dialog gave its buttons while
   // the page loaded, so typing reaches the page (and the field it focuses) without a click.
   const framed = page !== null && "url" in page;
   useEffect(() => {
     const f = frame.current;
-    if (!pluginDialog || !framed || !f) return;
+    if (!pluginDialog || pluginDialog.takesFocus === false || !framed || !f) return;
     const body = f.closest<HTMLElement>("[data-dialog-body]");
     if (body && !body.contains(f.ownerDocument.activeElement)) f.focus({ preventScroll: true });
   }, [pluginDialog, framed]);
@@ -780,9 +800,8 @@ export function WebView({
       }}
     />
   );
-  if (!ownHeader) return iframe;
   return (
-    <div className={styles.webWrap}>
+    <div ref={wrap} className={styles.webWrap}>
       {headless && <ToolWindowCornerActions className={styles.cornerActions} />}
       {iframe}
     </div>

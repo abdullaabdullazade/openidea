@@ -49,6 +49,7 @@ import type { WorkspaceHistoryTarget } from "./workspaceHistory";
 import { isNavigation } from "./navHistory";
 
 export interface SlotHost {
+  locateTab?(tabId: string): { tab: { input: { path?: string } } } | null;
   onFocus(slot: EditorSlot): void;
   onBlur(slot: EditorSlot): void;
   /** `navigatedFrom`: the caret before a navigation transaction (mouse click, find, jump…). */
@@ -283,10 +284,19 @@ export class EditorSlot {
         // Gutters sit outside the content DOM. Gutter extensions with their own menu (breakpoints,
         // annotations) handle the event first and prevent its default.
         const onContextMenu = (e: MouseEvent) => {
-          if (e.defaultPrevented || !inGutterMenuArea(e.target)) return;
-          e.preventDefault();
-          const block = view.lineBlockAtHeight(e.clientY - view.documentTop);
-          showContextMenu(e, gutterMenuItems(this, view.state.doc.lineAt(block.from).number - 1));
+          if (e.defaultPrevented) return;
+          if (inGutterMenuArea(e.target)) {
+            e.preventDefault();
+            const block = view.lineBlockAtHeight(e.clientY - view.documentTop);
+            showContextMenu(e, gutterMenuItems(this, view.state.doc.lineAt(block.from).number - 1));
+            return;
+          }
+          // The content DOM's own handler opens the menu over text. Widgets that ignore events
+          // (Code Vision rows, inlay hints) and blank space beside or below the text leave it
+          // unhandled; they still belong to the editor menu, not the generic text-field menu.
+          const target = e.target instanceof Element ? e.target : null;
+          if (!target || !view.scrollDOM.contains(target) || target.closest("input, textarea")) return;
+          this.host.onContextMenu(this, e);
         };
         view.dom.addEventListener("contextmenu", onContextMenu);
         return { destroy: () => view.dom.removeEventListener("contextmenu", onContextMenu) };
@@ -322,7 +332,13 @@ export class EditorSlot {
       if (this.scroll) view.dispatch({ effects: this.scroll });
     }
     this.scroll = null;
-    this.handle = { view, ctx: this.model.ctx(), tabId: this.tabId };
+    const path = this.host.locateTab?.(this.tabId)?.tab.input.path;
+    this.handle = {
+      view,
+      ctx: this.model.ctx(),
+      tabId: this.tabId,
+      tabPath: path && path !== this.model.path && this.model.paths.has(path) ? path : undefined,
+    };
     _addEditor(this.handle);
     if (this.pendingReveal) {
       const r = this.pendingReveal;

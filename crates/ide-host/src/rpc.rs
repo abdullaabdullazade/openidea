@@ -31,7 +31,9 @@ use std::sync::{Arc, OnceLock};
 /// 3: binary arguments (`IpcBytes`) are base64 strings, not arrays of numbers.
 /// 4: a running tool's output arrives as `AgentEvent::ToolOutput` appends; a client that
 /// doesn't know the event would show stale output.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// 5: fuzzy-match `indices` of file, folder and symbol results are UTF-16 units; a client
+/// of another version would highlight the wrong characters of non-ASCII names.
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const SESSION_REPLACED: &str = "session_replaced";
 /// What `openidea-server --attach` reports when another build's backend keeps the project
 /// (clients match it to offer stopping that backend).
@@ -54,6 +56,9 @@ pub struct ServerInfo {
     pub os: String,
     pub arch: String,
     pub home: String,
+    /// Content hash prefix (16 hex chars) of the running `openidea-server` binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_policy: Option<RemoteIdlePolicy>,
 }
@@ -370,7 +375,7 @@ where
         scope,
         stop: Default::default(),
     });
-    let p = Peer::connect(reader, writer, handler);
+    let p = Peer::connect_bounded(reader, writer, handler, std::time::Duration::from_secs(10));
     let _ = connection.set(p.clone());
     registration.send_replace(ClientRegistration { peer: Some(p.clone()), generation: None });
     let generation = clients.add(p.clone(), kind);
@@ -401,8 +406,11 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::AutomationsChanged
         | IdeEvent::PlotAdded { .. }
         | IdeEvent::ProjectTrustChanged { .. }
+        | IdeEvent::AndroidSdkChanged { .. }
         | IdeEvent::Direnv { .. }
         | IdeEvent::FlutterDevices { .. }
+        | IdeEvent::UnityEditor { .. }
+        | IdeEvent::UnityPipeline { .. }
         | IdeEvent::FsChanged { .. }
         | IdeEvent::ExcludedDirsChanged { .. }
         | IdeEvent::DocPatched { .. }
@@ -417,6 +425,7 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::CloneFinished { .. }
         | IdeEvent::IndexState { .. }
         | IdeEvent::VcsChanged { .. }
+        | IdeEvent::MailmapChanged { .. }
         | IdeEvent::LanguageServer { .. }
         | IdeEvent::LanguageServerWarning { .. }
         | IdeEvent::LanguageServerRemoved { .. }
@@ -435,7 +444,8 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::AskpassDone { .. }
         | IdeEvent::FileApiConfirm { .. }
         | IdeEvent::FileApiConfirmDone { .. }
-        | IdeEvent::NotebookKernel { .. } => true,
+        | IdeEvent::NotebookKernel { .. }
+        | IdeEvent::WebServerStatusChanged => true,
     }
 }
 
@@ -523,15 +533,21 @@ impl DaemonClient {
             return Ok(());
         }
         let name = params.get("client").and_then(Value::as_str).map(str::to_owned);
-        let _one = self.clients.transition();
-        for (kind, old) in self.clients.identify(generation, name)? {
+        let replaced = {
+            let _one = self.clients.transition();
+            let replaced = self.clients.identify(generation, name)?;
+            for (kind, _) in &replaced {
+                self.clients.left_during_transition(host, kind);
+            }
+            replaced
+        };
+        for (_, old) in replaced {
             // Await an acknowledgement before tearing down the old transport.
             let _ = host.runtime.block_on(tokio::time::timeout(
                 std::time::Duration::from_millis(750),
                 old.request::<_, ()>(SESSION_REPLACED, (), None),
             ));
             old.kill();
-            self.clients.left_during_transition(host, &kind);
         }
         Ok(())
     }
@@ -559,6 +575,18 @@ impl DaemonClient {
     }
 }
 
+fn current_build_hex() -> Option<String> {
+    static BUILD: OnceLock<Option<String>> = OnceLock::new();
+    BUILD
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(std::fs::File::open(&exe).ok()?).ok()?;
+            Some(hasher.finalize().to_hex()[..16].to_owned())
+        })
+        .clone()
+}
+
 pub(crate) fn server_info(idle_policy: Option<RemoteIdlePolicy>) -> ServerInfo {
     ServerInfo {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -566,6 +594,7 @@ pub(crate) fn server_info(idle_policy: Option<RemoteIdlePolicy>) -> ServerInfo {
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
         home: dirs::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default(),
+        build: current_build_hex(),
         idle_policy,
     }
 }
@@ -673,6 +702,18 @@ pub fn error_from_reply(e: ide_jsonrpc::RpcError) -> IdeError {
 mod tests {
     use super::*;
     use ide_core::event::{AskpassKind, McpUiRequest, NotifyLevel};
+
+    #[test]
+    fn server_info_includes_binary_build_id_and_tolerates_legacy_json() {
+        let info = server_info(None);
+        let build = info.build.as_deref().expect("server_info should report a binary build id");
+        assert_eq!(build.len(), 16);
+        assert!(build.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let legacy = r#"{"version":"0.1.59","protocol":5,"os":"linux","arch":"aarch64","home":"/home/me"}"#;
+        let parsed: ServerInfo = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.build, None);
+    }
 
     #[tokio::test]
     async fn an_early_request_waits_for_its_daemon_client_registration() {

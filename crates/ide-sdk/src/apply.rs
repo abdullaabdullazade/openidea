@@ -6,7 +6,9 @@ use crate::exec::{path_with, search_path, which};
 use crate::npm::{has_ts_api, native_typescript, own_typescript};
 use crate::{angular, astro, godot, pinned, vue};
 use crate::{bin_dir, exe, venv_of};
-use ide_core::settings::{InspectionLevel, InspectionSettings, LanguageServerSettings, Settings, TsServerLog};
+use ide_core::settings::{
+    DependencyScope, InspectionLevel, InspectionSettings, LanguageServerSettings, ProjectLibrary, Settings, TsServerLog,
+};
 use ide_core::version_managers::Tool;
 use ide_core::{IdeError, IdeResult};
 use ide_language::{LanguageConfig, LanguageServerConfig};
@@ -15,6 +17,9 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+mod terminal;
+pub use terminal::apply_terminal_sdks;
 
 fn non_empty(s: &str) -> Option<&str> {
     let s = s.trim();
@@ -338,18 +343,35 @@ pub fn maven_command(root: &Path, s: &Settings) -> Option<PathBuf> {
             None => tracing::warn!("Maven daemon is enabled but mvnd was not found; building with mvn"),
         }
     }
-    let name = if cfg!(windows) { "mvn.cmd" } else { "mvn" };
     let Some(p) = setting_path(root, &s.languages.java.maven.home) else {
         if root.join("mvnw").is_file() || root.join("mvnw.cmd").is_file() {
             return None;
         }
         let (dir, _) = pinned::pinned_install(root, Tool::Maven)?;
         let homes = std::iter::once(dir.clone()).chain(std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()));
-        return homes.map(|h| h.join("bin").join(name)).find(|c| c.is_file());
+        return homes.map(|h| h.join("bin").join(MVN)).find(|c| c.is_file());
     };
+    configured_maven(p)
+}
+
+const MVN: &str = if cfg!(windows) { "mvn.cmd" } else { "mvn" };
+
+fn configured_maven(p: PathBuf) -> Option<PathBuf> {
+    let found = [p.clone(), p.join("bin").join(MVN), p.join(MVN)].into_iter().find(|c| c.is_file());
+    if found.is_none() {
+        tracing::warn!("Maven home {} has no {MVN}", p.display());
+    }
+    found
+}
+
+/// The sbt launcher of Settings › sbt: `home` itself, `<home>/bin/sbt` or `<home>/sbt`.
+/// `None` = no home set (or none of those exists): the build's own launcher stays.
+pub fn sbt_command(root: &Path, s: &Settings) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "sbt.bat" } else { "sbt" };
+    let p = setting_path(root, &s.languages.sbt.home)?;
     let found = [p.clone(), p.join("bin").join(name), p.join(name)].into_iter().find(|c| c.is_file());
     if found.is_none() {
-        tracing::warn!("Maven home {} has no {name}", p.display());
+        tracing::warn!("sbt home {} has no {name}", p.display());
     }
     found
 }
@@ -781,6 +803,13 @@ pub fn maven_local_repository(root: &Path, s: &Settings) -> Option<PathBuf> {
     })
 }
 
+/// The Gradle user home from settings, else GRADLE_USER_HOME, else ~/.gradle.
+pub fn gradle_user_home(root: &Path, s: &Settings) -> Option<PathBuf> {
+    setting_path(root, &s.languages.java.gradle.user_home)
+        .or_else(|| std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from))
+        .or_else(|| Some(crate::home_dir()?.join(".gradle")))
+}
+
 /// The local repository a plain `mvn` uses when nothing is configured: `<localRepository>` of
 /// `~/.m2/settings.xml`, else `~/.m2/repository`.
 pub fn default_maven_repository() -> Option<PathBuf> {
@@ -946,6 +975,7 @@ pub fn configure_maven_import(
     excluded_poms: &[PathBuf],
     excluded_folders: &[String],
     build_files: Option<&[String]>,
+    auto_discover: bool,
 ) {
     if cfg.name != "jdtls" {
         return;
@@ -986,6 +1016,16 @@ pub fn configure_maven_import(
     if let Some(files) = build_files {
         merge_init_options(cfg, json!({"projectConfigurations": files}));
     }
+    let explicit_poms = build_files
+        .unwrap_or_default()
+        .iter()
+        .filter(|uri| uri.rsplit('/').next().is_some_and(|file| file.eq_ignore_ascii_case("pom.xml")));
+    if !auto_discover {
+        let enabled = explicit_poms.clone().next().is_some();
+        let imports = json!({"java": {"import": {"maven": {"enabled": enabled}}}});
+        merge_init_options(cfg, json!({"settings": imports}));
+        merge(cfg.settings.get_or_insert_with(|| json!({})), imports);
+    }
     if !excluded_poms.is_empty() || !excluded_folders.is_empty() {
         merge_init_options(cfg, json!({"settings": {"java": {"import": {"exclusions": exclusions}}}}));
         if let Some(settings) = &mut cfg.settings {
@@ -994,6 +1034,8 @@ pub fn configure_maven_import(
                 json!({"java": {"import": {"exclusions": exclusions}}, "settings": {"java": {"import": {"exclusions": exclusions}}}}),
             );
         }
+    }
+    if !auto_discover || !excluded_poms.is_empty() || !excluded_folders.is_empty() {
         // A fresh workspace cannot retain Maven projects imported before unlinking.
         if let Some(index) = cfg.args.iter().position(|arg| arg == "-data")
             && let Some(workspace) = cfg.args.get_mut(index + 1)
@@ -1004,7 +1046,8 @@ pub fn configure_maven_import(
                 // folders keep the workspace their unlinked POMs already had.
                 excluded_folders.iter().map(|f| format!("folder:{f}").into()),
             );
-            for path in excluded {
+            let explicit = std::iter::once("explicit".into()).chain(explicit_poms.map(|uri| uri.as_str().into()));
+            for path in excluded.chain(explicit.filter(|_| !auto_discover)) {
                 for byte in path.bytes().chain([0]) {
                     hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
                 }
@@ -1254,6 +1297,61 @@ fn environment_of(python: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Records the Project Structure libraries in a java-analyzer's configuration, which sends them
+/// with `java-analyzer/replaceLibraries`; jdtls takes them as `referencedLibraries`.
+pub fn configure_java_analyzer_libraries(cfg: &mut LanguageServerConfig, root: &Path, libraries: &[ProjectLibrary]) {
+    if cfg.name != "java-analyzer" {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let entries: Vec<Value> = libraries
+        .iter()
+        .flat_map(|library| {
+            // java-analyzer hides a `test` library from main code, which `provided` ones are for;
+            // runs drop them from the classpath themselves.
+            let test = library.scope == DependencyScope::Test;
+            library
+                .classes
+                .iter()
+                .flat_map(|entry| crate::libraries::library_class_paths(root, entry))
+                .map(move |path| (path, test))
+        })
+        .filter(|entry| seen.insert(entry.clone()))
+        .map(|(path, test)| json!({ "path": path, "test": test }))
+        .collect();
+    // Absent, not empty, without libraries: a server nobody configured is left alone.
+    if !entries.is_empty() {
+        let settings = cfg.settings.get_or_insert_with(|| json!({}));
+        settings["openidea"]["libraries"] = Value::Array(entries);
+        settings["openidea"]["modules"] = json!(build_module_dirs(root));
+    }
+}
+
+/// Folders below `root` with a Maven or Gradle build file. java-analyzer gives a library only to
+/// the module a request names (a parent's submodules don't inherit it), so each one is named.
+fn build_module_dirs(root: &Path) -> Vec<PathBuf> {
+    use ide_core::project_roots::{is_linked_worktree, is_skipped_dir};
+    // Bound wide monorepos as well as deep ones, as for tsconfig plugin discovery.
+    let mut walker = ignore::WalkBuilder::new(root);
+    walker.max_depth(Some(7)).follow_links(false).filter_entry(|entry| {
+        entry.depth() == 0
+            || !entry.file_type().is_some_and(|ty| ty.is_dir())
+            || (entry.file_name() != "src"
+                && !is_skipped_dir(&entry.file_name().to_string_lossy())
+                && !is_linked_worktree(entry.path()))
+    });
+    let mut dirs: Vec<_> = walker
+        .build()
+        .take(50_000)
+        .flatten()
+        .filter(|e| matches!(e.file_name().to_str(), Some("pom.xml" | "build.gradle" | "build.gradle.kts")))
+        .filter_map(|e| e.path().parent().map(Path::to_path_buf))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
 pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root: &Path, s: &Settings) {
     let mut path_dirs: Vec<PathBuf> = Vec::new();
     if let Some(custom) = tool_command(root, s, &cfg.command) {
@@ -1463,6 +1561,12 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
         if let Some(repo) = maven_local_repository(root, s) {
             layer.insert("maven".into(), json!({ "localRepository": repo.to_string_lossy() }));
         }
+        // Read for the closed sources of modules whose build declares no encoding; UTF-8 is
+        // the server's own default.
+        let encoding = s.editor.encodings.project.trim().to_ascii_lowercase();
+        if !matches!(encoding.as_str(), "" | "utf-8" | "utf8") {
+            layer.insert("encoding".into(), json!(encoding));
+        }
         if !layer.is_empty() {
             merge_init_options(cfg, Value::Object(layer));
         }
@@ -1481,12 +1585,14 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
     let vue_command = s.tool_path(vue::SERVER).and_then(|p| setting_path(root, p));
     let vue_command = vue_command.as_deref().map_or(vue::SERVER.into(), Path::to_string_lossy);
     let vue_pkg = vue::server_package(&vue_command, &search_path());
+    // Walks the project, so only for the server whose Vue support it decides.
+    let is_vue = name == "vtsls" && vue_pkg.is_some() && vue::used(server_root, root);
     // TypeScript 7 serves LSP itself: it replaces the tsserver-based server, whose plugin
     // host goes away with it. The Vue language server's `@vue/typescript-plugin` loads into
     // that host, so a Vue project that has the server keeps the vtsls route and its `.vue`
     // support; elsewhere the native server still wins.
     if matches!(name, "vtsls" | "typescript-language-server")
-        && !(name == "vtsls" && vue_pkg.is_some() && (vue::vue_project(server_root) || vue::vue_project(root)))
+        && !is_vue
         && let Some(native) = native_tsdk(server_root, s).or_else(|| native_tsdk(root, s))
     {
         cfg.command = native.to_string_lossy().into_owned();
@@ -1500,9 +1606,7 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
         cfg.tsserver_project = false;
         return;
     }
-    if name == "vtsls"
-        && let Some(vue) = vue_pkg
-    {
+    if is_vue && let Some(vue) = vue_pkg {
         let plugin = vue::tsserver_plugin(&vue);
         merge_init_options(cfg, json!({ "vtsls": { "tsserver": { "globalPlugins": [plugin] } } }));
         cfg.tsserver_project_extras.extensions = vec![vue::EXTENSION.into()];
@@ -1513,11 +1617,13 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
             cfg,
             json!({ "typescript": { "tsserver": { "useSyntaxServer": "never", "maxTsServerMemory": 8192 } } }),
         );
+    }
+    if name == "vtsls"
+        && server_root.ancestors().any(|d| d.join("tsconfig.json").is_file() || d.join("jsconfig.json").is_file())
+    {
         // A configured project resolves its own types; the typings installer only
         // serves inferred projects and keeps scanning npm in the background.
-        if server_root.ancestors().any(|d| d.join("tsconfig.json").is_file() || d.join("jsconfig.json").is_file()) {
-            merge_init_options(cfg, json!({ "typescript": { "disableAutomaticTypeAcquisition": true } }));
-        }
+        merge_init_options(cfg, json!({ "typescript": { "disableAutomaticTypeAcquisition": true } }));
     }
     let memory = s.languages.typescript.tsserver_max_memory;
     if name == "vtsls" && memory > 0 {
@@ -2622,6 +2728,25 @@ mod python_user_path_tests {
 }
 
 #[cfg(test)]
+mod java_library_tests {
+    use super::*;
+
+    #[test]
+    fn project_libraries_skip_build_output_and_nested_worktrees() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        for dir in ["app", "app/sub", "target/output", "out/generated", "copy", "copy/app"] {
+            let path = root.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("pom.xml"), "").unwrap();
+        }
+        std::fs::write(root.join("copy/.git"), "gitdir: ../.git/worktrees/copy").unwrap();
+        std::fs::write(root.join("app/build.gradle.kts"), "").unwrap();
+        assert_eq!(build_module_dirs(root), [root.join("app"), root.join("app/sub")]);
+    }
+}
+
+#[cfg(test)]
 mod java_compiler_tests {
     use super::*;
 
@@ -2815,6 +2940,7 @@ mod maven_linkage_tests {
         let mut s = Settings::default();
         s.tools
             .insert(vue::SERVER.into(), ide_core::settings::ToolSettings { path: bin.to_string_lossy().into_owned() });
+        std::fs::write(root.join("package.json"), r#"{"dependencies":{"vue":"^3.5.0"}}"#).unwrap();
         std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
         let mut cfg = custom_server("vtsls", &LanguageServerSettings::default());
         configure_server(&mut cfg, root, root, &s);
@@ -2950,7 +3076,20 @@ mod maven_linkage_tests {
         let mut s = Settings::default();
         s.tools
             .insert(vue::SERVER.into(), ide_core::settings::ToolSettings { path: bin.to_string_lossy().into_owned() });
-        // No tsconfig/jsconfig anywhere: inferred projects still want the typings installer.
+        // Non-Vue projects do not receive Vue plugins or the 8 GB hybrid heap cap even when
+        // vue-language-server is installed.
+        std::fs::write(root.join("package.json"), r#"{"dependencies":{"react":"^19.0.0"}}"#).unwrap();
+        let mut cfg = custom_server("vtsls", &LanguageServerSettings::default());
+        configure_server(&mut cfg, root, root, &s);
+        let options = serde_json::to_value(cfg.initialization_options).unwrap();
+        assert!(options.pointer("/vtsls/tsserver/globalPlugins").is_none());
+        assert!(options.pointer("/typescript/tsserver/useSyntaxServer").is_none());
+        assert!(options.pointer("/typescript/tsserver/maxTsServerMemory").is_none());
+        assert!(cfg.tsserver_project_extras.extensions.is_empty());
+
+        // Vue project without tsconfig/jsconfig: hybrid mode applies, and inferred projects
+        // still keep automatic type acquisition.
+        std::fs::write(root.join("package.json"), r#"{"dependencies":{"vue":"^3.5.0"}}"#).unwrap();
         let mut cfg = custom_server("vtsls", &LanguageServerSettings::default());
         configure_server(&mut cfg, root, root, &s);
         let options = serde_json::to_value(cfg.initialization_options).unwrap();
@@ -3157,6 +3296,27 @@ mod maven_linkage_tests {
     }
 
     #[test]
+    fn manual_maven_import_isolates_the_workspace_and_disables_the_importer_without_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let configure = |files: &[String], enabled: bool| {
+            let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
+            cfg.args = vec!["-data".into(), "/cache/jdtls".into()];
+            configure_maven_import(&mut cfg, tmp.path(), &[], &[], Some(files), false);
+            let options = serde_json::to_value(&cfg.initialization_options).unwrap();
+            assert_eq!(options["projectConfigurations"], json!(files));
+            assert_eq!(options.pointer("/settings/java/import/maven/enabled"), Some(&json!(enabled)));
+            assert_eq!(cfg.settings.unwrap().pointer("/java/import/maven/enabled"), Some(&json!(enabled)));
+            assert!(cfg.args[1].starts_with("/cache/jdtls-maven-"));
+            cfg.args.pop().unwrap()
+        };
+        let empty = configure(&[], false);
+        assert_eq!(empty, configure(&["file:///p/build.gradle".into()], false));
+        let app = configure(&["file:///p/app/pom.xml".into()], true);
+        assert_ne!(app, empty);
+        assert_ne!(app, configure(&["file:///p/tool/pom.xml".into()], true));
+    }
+
+    #[test]
     fn import_excludes_unlinked_modules_and_changes_persistent_workspace() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("a/child")).unwrap();
@@ -3166,7 +3326,7 @@ mod maven_linkage_tests {
         let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
         cfg.args = vec!["-data".into(), "/cache/jdtls".into()];
         merge_init_options(&mut cfg, json!({"settings":{"java":{"import":{"exclusions":["**/custom"]}}}}));
-        configure_maven_import(&mut cfg, tmp.path(), &["a/child/pom.xml".into(), "a/pom.xml".into()], &[], None);
+        configure_maven_import(&mut cfg, tmp.path(), &["a/child/pom.xml".into(), "a/pom.xml".into()], &[], None, true);
         let options = serde_json::to_value(cfg.initialization_options).unwrap();
         let exclusions = options.pointer("/settings/java/import/exclusions").unwrap().as_array().unwrap();
         assert!(exclusions.contains(&json!("**/custom")));
@@ -3183,7 +3343,7 @@ mod maven_linkage_tests {
         let workspace = |excluded: &[String]| {
             let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
             cfg.args = vec!["-data".into(), "/cache/jdtls".into()];
-            configure_maven_import(&mut cfg, tmp.path(), &[], excluded, None);
+            configure_maven_import(&mut cfg, tmp.path(), &[], excluded, None, true);
             (serde_json::to_value(cfg.initialization_options).unwrap(), cfg.args[1].clone())
         };
         let (options, data) = workspace(&[".worktrees".into(), "out/[old]".into()]);
@@ -3205,15 +3365,15 @@ mod maven_linkage_tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
         let files = ["file:///p/r/x/pom.xml".to_owned(), "file:///p/build.gradle".to_owned()];
-        configure_maven_import(&mut cfg, tmp.path(), &["r/y/pom.xml".into()], &[], Some(&files));
+        configure_maven_import(&mut cfg, tmp.path(), &["r/y/pom.xml".into()], &[], Some(&files), true);
         let options = serde_json::to_value(cfg.initialization_options).unwrap();
         assert_eq!(options["projectConfigurations"], json!(files));
         // Nothing unlinked, but a linked POM the folder scan can't reach: still listed.
         let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
-        configure_maven_import(&mut cfg, tmp.path(), &[], &[], Some(&files));
+        configure_maven_import(&mut cfg, tmp.path(), &[], &[], Some(&files), true);
         assert_eq!(serde_json::to_value(cfg.initialization_options).unwrap()["projectConfigurations"], json!(files));
         let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
-        configure_maven_import(&mut cfg, tmp.path(), &[], &[], None);
+        configure_maven_import(&mut cfg, tmp.path(), &[], &[], None, true);
         assert!(serde_json::to_value(cfg.initialization_options).unwrap().get("projectConfigurations").is_none());
     }
 
@@ -3395,5 +3555,25 @@ mod biome_tests {
         s.tools
             .insert("biome".into(), ide_core::settings::ToolSettings { path: custom.to_string_lossy().into_owned() });
         assert_eq!(configured(&s, &web), custom);
+    }
+}
+
+#[cfg(test)]
+mod sbt_command_tests {
+    use super::*;
+
+    #[test]
+    fn the_sbt_home_resolves_to_its_launcher_and_empty_keeps_the_builds_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let name = if cfg!(windows) { "sbt.bat" } else { "sbt" };
+        std::fs::create_dir_all(root.join("tool/bin")).unwrap();
+        std::fs::write(root.join("tool/bin").join(name), "").unwrap();
+        let mut settings = Settings::default();
+        assert_eq!(sbt_command(root, &settings), None);
+        settings.languages.sbt.home = "tool".into();
+        assert_eq!(sbt_command(root, &settings), Some(root.join("tool/bin").join(name)));
+        settings.languages.sbt.home = "missing".into();
+        assert_eq!(sbt_command(root, &settings), None);
     }
 }

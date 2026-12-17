@@ -723,7 +723,9 @@ test("Markdown preview aligns Mermaid diagrams to their container align attribut
   expect(Math.abs(offsets[3]!.leftGap - offsets[3]!.rightGap)).toBeLessThanOrEqual(1.5);
 });
 
-test("the bookmark gutter takes no width until the file has a bookmark", async ({ workbench: page }) => {
+test("the bookmark gutter collapses when empty and scales numbered bookmarks with editor zoom", async ({
+  workbench: page,
+}) => {
   const editor = await openFromTree(page, "README.md");
   const column = editor.locator(".cm-gutter.cm-openidea-bookmarks");
   const width = () => column.evaluate((el) => el.getBoundingClientRect().width);
@@ -732,7 +734,33 @@ test("the bookmark gutter takes no width until the file has a bookmark", async (
   await editor.locator(".cm-content").click();
   await page.keyboard.press("F3");
   await expect(column.locator(".cm-openidea-bookmark")).toBeVisible();
-  await expect.poll(width).toBeGreaterThan(0);
+  const plainWidth = await width();
+  expect(plainWidth).toBeGreaterThan(0);
+
+  await page.keyboard.press("Control+Shift+1");
+  const marker = column.locator(".cm-openidea-bookmarkMnemonic");
+  await expect(marker).toHaveText("1");
+  const checkSize = async (size: number) => {
+    await expect(marker).toHaveCSS("width", `${size}px`);
+    await expect(marker).toHaveCSS("height", `${size}px`);
+    await expect(marker).toHaveCSS("font-size", `${size * 0.75}px`);
+    await expect(marker).toHaveCSS(
+      "font-family",
+      await editor.locator(".cm-content").evaluate((el) => getComputedStyle(el).fontFamily),
+    );
+  };
+  await checkSize(14);
+  expect(await width()).toBe(plainWidth);
+  await page.evaluate(async () => {
+    const path = "/src/platform/actions.ts";
+    const { executeAction } = await import(/* @vite-ignore */ path);
+    for (let i = 0; i < 4; i++) await executeAction("editor.increaseFontSize");
+  });
+  await checkSize(18);
+  expect(await width()).toBe(plainWidth + 4);
+
+  await page.keyboard.press("Control+Shift+1");
+  await expect.poll(width).toBe(0);
 });
 
 test("single-line selection stays on its own row when font glyphs exceed line height", async ({ workbench: page }) => {
@@ -881,6 +909,34 @@ test("vertical tabs leave a narrow editor group most of its width", async ({ wor
     const [paneBox, contentBox] = await Promise.all([pane.boundingBox(), pane.getByRole("tabpanel").boundingBox()]);
     expect(contentBox!.width).toBeGreaterThanOrEqual(paneBox!.width * 0.6 - 1);
   }
+});
+
+test("vertical editor tabs are as tall as horizontal ones and spaced like the tab strip", async ({
+  workbench: page,
+}) => {
+  await openFromTree(page, "settings.gradle.kts");
+  await openFromTree(page, "README.md");
+  const strip = page.getByRole("tablist", { name: "Editor tabs" });
+  const horizontal = (await strip.getByRole("tab").first().boundingBox())!.height;
+  await page.evaluate(async () => {
+    const projectModule = "/src/platform/project.ts";
+    const schemaModule = "/src/features/settings/model/schema.ts";
+    const [{ useProject }, { DEFAULT_SETTINGS }] = await Promise.all([
+      import(/* @vite-ignore */ projectModule),
+      import(/* @vite-ignore */ schemaModule),
+    ]);
+    const base = useProject.getState().settings ?? DEFAULT_SETTINGS;
+    useProject.setState({
+      settings: { ...base, editor: { ...base.editor, tabs: { ...base.editor.tabs, placement: "left" } } },
+    });
+  });
+  await expect(strip).toHaveAttribute("aria-orientation", "vertical");
+  const [first, second] = await Promise.all([0, 1].map((i) => strip.getByRole("tab").nth(i).boundingBox()));
+  expect(first!.height).toBeCloseTo(horizontal, 0);
+  const header = await page.evaluate(() =>
+    parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--h-header")),
+  );
+  expect(second!.y - first!.y).toBeCloseTo(header, 0);
 });
 
 test("dragging the vertical tab column's edge resizes it and the width is kept", async ({ workbench: page }) => {

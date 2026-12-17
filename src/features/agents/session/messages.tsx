@@ -12,6 +12,7 @@ import { memo, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, t
 import { AgentReply, MessageActions, ReplyActions } from "../AgentReply";
 import { CliSignInDialog } from "@/workbench/CliSignInDialog";
 import { Composer } from "../Composer";
+import { mobileImage, originalImages } from "../mobileImages";
 import { ImageStrip } from "../ImageStrip";
 import { ReferencedText } from "../ReferenceChip";
 import styles from "../Session.module.css";
@@ -50,6 +51,9 @@ import { providerName, type RowTask, samePropsExcept, type UserEntry } from "./s
 import { PlanEntry, SubagentCard, ThoughtEntry, ToolEntry } from "./toolEntries";
 
 const NO_IMAGES: AgentImage[] = [];
+// The transcript stores Codex review notices as errors and keeps only their text.
+const CODEX_APPROVED =
+  /^Automatic approval review approved \(risk: (?:low|medium|high|critical), authorization: (?:unknown|low|medium|high)\)(?:: |$)/;
 
 /** When a message was sent, or when the turn behind a reply finished, and how long it took. */
 function MessageTime({
@@ -138,6 +142,7 @@ function AgentMessage({
 interface EntryProps {
   index: number;
   task: RowTask;
+  authorBase?: string;
   /** Conversation entries key (`task.id` or `entriesKey(task.id, subagent.id)`). */
   sessionKey?: string;
   entry: AgentEntry;
@@ -159,6 +164,7 @@ interface EntryProps {
 function EntryView({
   index,
   task,
+  authorBase,
   sessionKey,
   entry,
   turn,
@@ -243,11 +249,20 @@ function EntryView({
     case "permission":
       // An open AskUserQuestion is the card itself, scrolling with the conversation; answered,
       // the record stays. Permission forms and plain approvals wait above the composer.
-      if (entry.chosen) return <PermissionLine task={task} entry={entry} />;
+      if (entry.chosen) return <PermissionLine task={task} entry={entry} onDiagramDrawn={onDiagramDrawn} />;
       if (!entry.questions?.length) return null;
-      return <QuestionForm key={entry.id} task={task} entry={entry} questions={entry.questions} drafts={drafts} />;
+      return (
+        <QuestionForm
+          key={entry.id}
+          task={task}
+          entry={entry}
+          questions={entry.questions}
+          drafts={drafts}
+          onDiagramDrawn={onDiagramDrawn}
+        />
+      );
     case "question":
-      if (entry.chosen) return <QuestionRecord task={task} entry={entry} />;
+      if (entry.chosen) return <QuestionRecord task={task} entry={entry} onDiagramDrawn={onDiagramDrawn} />;
       return (
         <div className={clsx(styles.permissionLine, styles.permissionAsking)}>
           <Icon name="warning" size={14} />
@@ -257,6 +272,14 @@ function EntryView({
         </div>
       );
     case "error":
+      if (authorBase === "codex" && CODEX_APPROVED.test(entry.message)) {
+        return (
+          <div className={clsx(styles.permissionLine, styles.permissionDone)} role="status">
+            <Icon name="green-checkmark" size={14} />
+            <span className={styles.permissionDetail}>{entry.message}</span>
+          </div>
+        );
+      }
       return <AgentErrorEntry task={task} message={entry.message} />;
   }
 }
@@ -301,7 +324,9 @@ function AgentErrorEntry({ task, message }: { task: RowTask; message: string }) 
     try {
       const original =
         (lastUser && submittedDraft(task.id, lastUser.text)) ??
-        (lastUser ? { text: lastUser.text, images: lastUser.images ?? [], files: [] } : undefined);
+        (lastUser
+          ? { text: lastUser.text, images: await originalImages(lastUser.images ?? []), files: [] }
+          : undefined);
       if (!fork) {
         if (original) await retrySubmittedDraft(task.id, original);
         return;
@@ -330,7 +355,7 @@ function AgentErrorEntry({ task, message }: { task: RowTask; message: string }) 
       <div className={styles.errorContent}>
         <span>{text}</span>
         {locked && (
-          <div>
+          <div className={styles.errorActions}>
             <Button size="small" disabled={recovering || !lastUser} onClick={() => void recover(false)}>
               <T>Retry</T>
             </Button>
@@ -375,7 +400,7 @@ export function UserMessage({
   pending?: boolean;
 }) {
   const tx = useTx();
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState<AgentImage[] | null>(null);
   const [editWidth, setEditWidth] = useState<number | null>(null);
   const bubbleRef = useRef<HTMLDivElement>(null);
   const swarm = useSwarm(useAgents((s) => s.tasks.get(task.id)?.swarm?.swarmId));
@@ -419,7 +444,8 @@ export function UserMessage({
   const startEditing = () => {
     const width = bubbleRef.current?.getBoundingClientRect().width ?? 0;
     setEditWidth(width > 0 ? width : null);
-    setEditing(true);
+    if (images.some(mobileImage)) void originalImages(images).then(setEditing, fail);
+    else setEditing(images);
   };
   // Images are listed after the files in `attachments` and shown as thumbnails instead.
   // Files mentioned in the text are chips there already.
@@ -487,12 +513,12 @@ export function UserMessage({
           task={task}
           turn={turn}
           initial={text}
-          initialImages={images}
+          initialImages={editing}
           initialWidth={editWidth}
           later={turn < turnCount - 1}
-          onCancel={() => setEditing(false)}
+          onCancel={() => setEditing(null)}
           onSend={async (nextText, nextImages, nextFiles) => {
-            if (await rerunFrom(task.id, turn, nextText, nextImages, undefined, nextFiles)) setEditing(false);
+            if (await rerunFrom(task.id, turn, nextText, nextImages, undefined, nextFiles)) setEditing(null);
           }}
         />
       ) : (

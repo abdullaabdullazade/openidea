@@ -30,7 +30,7 @@ import { consoleSchema, consoleSource, duckdbCatalogTree, revealInTree, sourceBy
 const INSPECTIONS = "sql-inspections";
 const INSPECT_DELAY = 400;
 
-function sourceOf(path: string): { id: string | null; driver: SqlDriver; model: DbCompletion | null } {
+export function sourceOf(path: string): { id: string | null; driver: SqlDriver; model: DbCompletion | null } {
   const id = consoleSource(path);
   const model = id ? (useDatabase.getState().completion[id] ?? null) : null;
   // Unqualified names resolve in the console's active schema (IDEA's schema dropdown).
@@ -49,6 +49,8 @@ function sourceOf(path: string): { id: string | null; driver: SqlDriver; model: 
 export interface SqlText {
   text(state: EditorState): string;
   at?(state: EditorState, pos: number): boolean;
+  /** Completion text as the host language writes it at `pos` (escaped in a string literal). */
+  escape?(state: EditorState, pos: number, text: string): string;
 }
 
 export const WHOLE_FILE: SqlText = { text: (state) => state.doc.toString() };

@@ -22,6 +22,21 @@ describe("startPointerDrag with a reordered macOS tap", () => {
     return { onStart, onEnd };
   };
 
+  it("leaves a finger moving across a phone row to scrolling and navigation", () => {
+    const source = document.body.appendChild(document.createElement("div"));
+    source.dataset.mobileShell = "";
+    const onStart = vi.fn();
+    startPointerDrag(
+      { button: 0, clientX: 0, clientY: 0, altKey: false, pointerType: "touch" },
+      source,
+      { type: "t", payload: "" },
+      { onStart },
+    );
+    fire("pointermove", 1, 40, 0);
+    fire("pointerup", 0, 40, 0);
+    expect(onStart).not.toHaveBeenCalled();
+  });
+
   it("never starts a drag from moves with no button held", () => {
     const { onStart, onEnd } = start();
     fire("pointermove", 0, 40, 0);
@@ -77,6 +92,29 @@ describe("startPointerDrag with a reordered macOS tap", () => {
     expect(document.querySelector("[aria-hidden]")!.parentElement).toBe(document.body);
     fire("pointerup", 0, 40, 0);
     expect(document.querySelector("[aria-hidden]")).toBeNull();
+  });
+
+  it("uses the custom ghost node when opts.ghost provides one", () => {
+    const source = document.body.appendChild(document.createElement("div"));
+    source.textContent = "full-width row";
+    const custom = document.createElement("div");
+    custom.textContent = "id";
+    startPointerDrag(
+      { button: 0, clientX: 0, clientY: 0, altKey: false },
+      source,
+      { type: "t", payload: "" },
+      {
+        ghost: () => custom,
+      },
+    );
+    fire("pointermove", 1, 40, 0);
+    const ghost = document.querySelector<HTMLElement>("[aria-hidden]")!;
+    expect(ghost).toBe(custom);
+    expect(ghost.style.position).toBe("fixed");
+    expect(ghost.style.left).toBe("0px");
+    expect(ghost.style.top).toBe("0px");
+    fire("pointerup", 0, 40, 0);
+    expect(custom.isConnected).toBe(false);
   });
 
   it("clears a text selection that began before the drag threshold (#3334)", () => {
