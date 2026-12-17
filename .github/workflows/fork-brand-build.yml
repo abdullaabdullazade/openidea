@@ -91,11 +91,14 @@ jobs:
             echo
             echo "Unsigned build: Windows SmartScreen may ask to confirm (More info → Run anyway); on macOS right-click the app → Open the first time. Auto-update is off; new builds appear here."
           } > notes.md
-          url="$(gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --target "$BRAND_REF" \
-            --title "OpenIDEA $VERSION (branded · upstream ${SHA:0:7})" --notes-file notes.md)"
-          id="$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -1)"
+          # Create through the API so the id comes back directly: a draft has no tag yet, so looking
+          # it up by tag name afterwards finds nothing and tauri-action fails with "Release not found".
+          id="$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+            -f tag_name="$TAG" -f target_commitish="$BRAND_REF" -F draft=true \
+            -f name="OpenIDEA $VERSION (branded · upstream ${SHA:0:7})" -F body=@notes.md --jq .id)"
+          [ -n "$id" ] || { echo "::error::Could not create the draft release."; exit 1; }
           echo "id=$id" >> "$GITHUB_OUTPUT"
-          echo "Draft release: $url (id $id)"
+          echo "Draft release: $TAG (id $id)"
 
   build:
     needs: prepare
