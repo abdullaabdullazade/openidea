@@ -141,6 +141,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf
       - run: pnpm install --frozen-lockfile
+      # tauri-action takes the first tauri.conf.json it finds, and mobile/ sorts before src-tauri/:
+      # without this it looks for "OpenIDEA Mobile" bundles and uploads nothing.
+      - name: Hide the mobile app's config
+        shell: bash
+        run: rm -f mobile/tauri.conf.json
       - name: Build and upload
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
